@@ -53,7 +53,22 @@ A parent process such as Hermes can read the same JSON, follow `next_offset` wit
 
 Use `--share-file` in place of `--file` only for material the provider may receive, including the path. Read the generated prompt. A task marked `hk.privacy=shareable` still needs `--allow-cloud` and an eligible provider. File tools or any private ancestor keep it local. The swarm rejects `write_file`. A tool-free task can save its answer in a result file.
 
-A provider with `kind` set to `gateway` uses a single `openrouter/…:free` model, one slot, a client key variable and an explicit project allowance. See the [RattleRoute example](https://github.com/jdot-dev/rattleroute/blob/main/docs/hk.md) for a complete synthetic plan. Preview with `--allow-cloud --check` before execution. The allowance limits HK scheduling. The gateway must independently enforce its own price and request limits.
+### Use RattleRoute
+
+Choose a route when you create the plan. The default plan uses Basalt only. `--gateway-model` selects a single [RattleRoute](https://github.com/jdot-dev/rattleroute) listener without requiring Basalt or OmniRoute. For a mixed plan, add `--with-basalt`. Private `--file` inputs always need a local route.
+
+Preview the synthetic retry example offline. Replace the placeholder with the listener's `RR_MODEL` when preparing a real plan. HK adds the `openrouter/` prefix.
+
+```sh
+"$hk" swarm init "$work/gateway" --gateway-model example/model-a:free --requests 4
+"$hk" swarm run "$work/gateway" --allow-cloud --check
+```
+
+The plan points to `127.0.0.1:20138`. Use `--gateway-port` at initialization for a different port. Add `--require-rattle` to restrict this route to a gateway reporting an active checker. HK trusts the local listener's report.
+
+For [live use](https://github.com/jdot-dev/rattleroute/blob/main/docs/hk.md), supply only `RR_CLIENT_KEY` to HK. Adding `--probe` to the preview checks the catalog without sending a prompt. Replace `--check` with `--out "$work/gateway-run"` to send the example. HK's four-request limit resets after 24 hours by default. The gateway's ledger remains independent and applies to every client.
+
+To keep using OmniRoute alongside Basalt, choose `--router-model openrouter/example/model-a:free --requests 4` in place of `--gateway-model … --requests 4`. Use the full route ID for OmniRoute.
 
 ## Running native workers directly
 

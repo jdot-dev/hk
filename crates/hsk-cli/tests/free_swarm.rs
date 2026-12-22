@@ -111,13 +111,13 @@ async fn respond(
                 json!({"id":CLOUD,"pricing":prices}),
                 json!({"id":SECOND,"pricing":prices}),
             ];
-            if case == "gateway-stall" {
+            if matches!(case, "gateway" | "gateway-stall" | "gateway-unchecked") {
                 let used = ep.count();
                 return Json(json!({
                     "data":[rows[1]],
                     "hk":{"version":1,"epoch":"fca00000000000000000000000000000",
                         "next":used+1,"remaining":10-used,"concurrency":1,"window":4,
-                        "rate_limit":30,"rate_remaining":29,"rate_next_ms":500,"rattle":true}
+                        "rate_limit":30,"rate_remaining":29,"rate_next_ms":500,"rattle":case != "gateway-unchecked"}
                 }))
                 .into_response();
             }
@@ -197,7 +197,7 @@ async fn respond(
         }
         _ => panic!("unexpected request {}", uri.path()),
     };
-    if case == "gateway-stall" {
+    if matches!(case, "gateway" | "gateway-stall" | "gateway-unchecked") {
         return (
             [
                 ("x-hk-stage", "settled"),
@@ -910,6 +910,215 @@ fn init_snapshots_only_selected_files_inside_the_project_and_hides_their_content
         fs::read_to_string(root.join("plan/tasks.jsonl")).unwrap(),
         snapshot
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_init_needs_no_other_route_and_only_uses_the_client_key() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let gateway = server("gateway").await;
+    let port = reqwest::Url::parse(&gateway.url)
+        .unwrap()
+        .port()
+        .unwrap()
+        .to_string();
+    call(
+        root,
+        &[
+            "swarm",
+            "init",
+            "plan",
+            "--gateway-model",
+            "studio/model:free",
+            "--gateway-port",
+            &port,
+            "--require-rattle",
+            "--requests",
+            "3",
+            "--window-secs",
+            "120",
+        ],
+        0,
+    );
+    let pool = load(&root.join("plan/pool.json"));
+    assert_eq!(pool["providers"].as_array().unwrap().len(), 1);
+    let route = &pool["providers"][0];
+    assert_eq!(route["kind"], "gateway");
+    assert_eq!(route["api_key_env"], "RR_CLIENT_KEY");
+    assert_eq!(route["models"][0]["id"], CLOUD);
+    assert_eq!(route["base_url"], gateway.url);
+    assert_eq!(route["require_rattle"], true);
+    assert_eq!(route["quota"]["window_secs"], 120);
+    assert!(!pool.to_string().contains(KEY));
+    let denied = cmd(
+        root,
+        &["swarm", "run", "plan", "--check", "--probe", "--json"],
+    )
+    .env("RR_CLIENT_KEY", KEY)
+    .output()
+    .unwrap();
+    let denied: Value = serde_json::from_str(&output(denied, 2)).unwrap();
+    assert_eq!(denied["blocked"], 1);
+    let probe = [
+        "swarm",
+        "run",
+        "plan",
+        "--check",
+        "--probe",
+        "--allow-cloud",
+        "--json",
+    ];
+    let no_key = run(root, &probe, 2);
+    assert_eq!(no_key["blocked"], 1);
+    assert_eq!(gateway.gets.load(Ordering::SeqCst), 0);
+    let execute = |args| {
+        let out = cmd(root, args)
+            .env_remove("ROUTER_TOKEN")
+            .env("RR_CLIENT_KEY", KEY)
+            .output()
+            .unwrap();
+        serde_json::from_str::<Value>(&output(out, 0)).unwrap()
+    };
+    let ready = execute(&probe);
+    assert_eq!(ready["tasks"][0]["ready"], json!(["rr"]));
+    assert_eq!(gateway.count(), 0);
+    let result = execute(CLOUD_RUN);
+    assert_eq!(result["counts"]["done"], 1);
+    assert_eq!(result["providers"][0]["verified_zero"], 1);
+    assert_eq!(result["providers"][0]["remaining"], 2);
+    assert_eq!(gateway.count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_init_keeps_private_files_on_explicit_local_routes() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::write(root.join("private"), "private only").unwrap();
+    fs::write(root.join("public"), "shareable").unwrap();
+    let args = [
+        "swarm",
+        "init",
+        "plan",
+        "--gateway-model",
+        "studio/model:free",
+        "--requests",
+        "2",
+        "--file",
+        "private",
+        "--share-file",
+        "public",
+    ];
+    call(root, &args, 1);
+    assert!(!root.join("plan").exists());
+    call(root, &[&args[..], &["--with-basalt"]].concat(), 0);
+    let check = run(
+        root,
+        &["swarm", "run", "plan", "--allow-cloud", "--check", "--json"],
+        0,
+    );
+    assert_eq!(check["tasks"][0]["eligible"], json!(["basalt"]));
+    assert_eq!(check["tasks"][1]["eligible"], json!(["basalt", "rr"]));
+    assert_eq!(
+        check["pool"]["providers"][1]["base_url"],
+        "http://127.0.0.1:20138/v1"
+    );
+    assert!(!check.to_string().contains("private only"));
+
+    let local = server("ok").await;
+    let gateway = server("gateway-unchecked").await;
+    let mut pool = check["pool"].clone();
+    pool["providers"][0]["base_url"] = json!(local.url);
+    pool["providers"][1]["base_url"] = json!(gateway.url);
+    let execute = |pool: &Value, dir: &str| {
+        fs::write(root.join("plan/pool.json"), pool.to_string()).unwrap();
+        let out = cmd(
+            root,
+            &[
+                "swarm",
+                "run",
+                "plan",
+                "--out",
+                dir,
+                "--allow-cloud",
+                "--json",
+            ],
+        )
+        .env("RR_CLIENT_KEY", KEY)
+        .output()
+        .unwrap();
+        let report: Value = serde_json::from_str(&output(out, 0)).unwrap();
+        assert_eq!(report["counts"]["done"], 2);
+    };
+    pool["providers"][1]["require_rattle"] = json!(true);
+    execute(&pool, "strict");
+    assert_eq!(local.count(), 2);
+    assert_eq!(gateway.count(), 0);
+
+    pool["providers"][1]["require_rattle"] = json!(false);
+    execute(&pool, "mixed");
+    assert_eq!(gateway.count(), 1);
+    let sent = gateway.calls()[0].to_string();
+    assert!(!sent.contains("private only") && sent.contains("shareable"));
+}
+
+#[test]
+fn gateway_init_rejects_incomplete_or_ambiguous_configuration_before_writing() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let both = ["--gateway-model", "studio/model:free", "--requests", "3"];
+    for args in [
+        vec!["--gateway-model", "studio/model:free"],
+        vec!["--requests", "3"],
+        vec!["--gateway-port", "20138"],
+        vec!["--with-basalt"],
+        vec!["--require-rattle"],
+        vec!["--share-file", "private"],
+        [&both[..], &["--router-model", CLOUD]].concat(),
+        [&both[..], &["--gateway-port", "0"]].concat(),
+    ] {
+        call(root, &[&["swarm", "init", "plan"][..], &args].concat(), 2);
+        assert!(!root.join("plan").exists());
+    }
+    for invalid in [
+        "studio/paid",
+        "opencode-zen/x-free",
+        CLOUD,
+        "OPENROUTER/x:free",
+        "_vendor/m:free",
+        "vendor/_m:free",
+    ] {
+        call(
+            root,
+            &[
+                "swarm",
+                "init",
+                "plan",
+                "--gateway-model",
+                invalid,
+                "--requests",
+                "1",
+            ],
+            1,
+        );
+        assert!(!root.join("plan").exists());
+    }
+    call(
+        root,
+        &[
+            &[
+                "swarm",
+                "init",
+                "plan",
+                "--with-basalt",
+                "--gateway-port",
+                "9292",
+            ][..],
+            &both,
+        ]
+        .concat(),
+        1,
+    );
+    assert!(!root.join("plan").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

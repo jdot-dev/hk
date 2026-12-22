@@ -45,6 +45,7 @@ Open `pool.json` and `tasks.jsonl` inside the plan directory. The example asks a
 | Check loaded Basalt models and their usage | `hk basalt models` and `hk basalt usage` |
 | Run a dependency graph with native workers | `hk run --help`, then `hk status RUN` |
 | Schedule a pool, resume work, or review receipts | [Swarm guide](docs/swarm.md) |
+| Send approved tasks through a local RattleRoute listener | [Gateway setup](docs/swarm.md#use-rattleroute) |
 | Use an existing Hermes profile or OpenCode installation | `hk hermes --help` or `hk opencode --help` |
 
 `hk` with no arguments opens the live interface in a terminal. It reads configured local sources, which can include agent session metadata, and can contact local services. See [the terminal guide](docs/terminal.md) before using it on a shared screen.
@@ -53,6 +54,6 @@ Open `pool.json` and `tasks.jsonl` inside the plan directory. The example asks a
 
 The kernel, native worker and terminal UI are Rust. Hermes, OpenCode, Basalt and [RattleRoute](https://github.com/jdot-dev/rattleroute) are optional. HK can run entirely against the mock. It ships without models, keys or a hosted quota.
 
-In `hk swarm`, tasks start private. Cloud routing requires an eligible task, a compatible route and an explicit `--allow-cloud`. Other commands, including external agent launches, have their own permissions. Treat run directories and prompts as private. Read [Security](SECURITY.md) before giving workers access to files.
+In `hk swarm`, files are private by default. Cloud routing requires an eligible task, a compatible route and an explicit `--allow-cloud`. Other commands, including external agent launches, have their own permissions. Treat run directories and prompts as private. Read [Security](SECURITY.md) before giving workers access to files.
 
 [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

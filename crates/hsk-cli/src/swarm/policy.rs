@@ -109,6 +109,19 @@ fn exact_free_id(id: &str) -> bool {
         .is_some_and(|(org, model)| slug(org) && slug(model) && org != "openrouter")
 }
 
+fn gateway_id(id: &str) -> bool {
+    let Some(model) = id.strip_prefix("openrouter/") else {
+        return false;
+    };
+    model.len() <= 160
+        && exact_free_id(id)
+        && model.split_once('/').is_some_and(|(vendor, name)| {
+            !vendor.eq_ignore_ascii_case("openrouter")
+                && vendor.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        })
+}
+
 impl Provider {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -168,8 +181,7 @@ impl Provider {
                     "use a single Basalt ID or auto"
                 ),
                 Kind::Gateway => ensure!(
-                    exact_free_id(&m.id)
-                        && m.id.starts_with("openrouter/")
+                    gateway_id(&m.id)
                         && self.slots == 1
                         && self.models.len() == 1
                         && self.api_key_env.is_some(),
@@ -344,6 +356,23 @@ fn placeholder() -> ModelRoute {
     }
 }
 
+fn review_model(id: String) -> Model {
+    Model {
+        id,
+        capabilities: vec!["review".into()],
+    }
+}
+
+fn allowance(requests: u64, window_secs: u64) -> Quota {
+    Quota {
+        requests,
+        window_secs,
+        remaining: None,
+        reset_at: None,
+        tokens: None,
+    }
+}
+
 /// Build a single shared request pool. The model list does not multiply the allowance.
 pub(super) fn router(ids: Vec<String>, requests: u64, window_secs: u64) -> Provider {
     Provider {
@@ -353,20 +382,32 @@ pub(super) fn router(ids: Vec<String>, requests: u64, window_secs: u64) -> Provi
         base_url: "http://127.0.0.1:20128/v1".into(),
         slots: 1,
         api_key_env: None,
-        quota: Some(Quota {
-            requests,
-            window_secs,
-            remaining: None,
-            reset_at: None,
-            tokens: None,
-        }),
-        models: ids
-            .into_iter()
-            .map(|id| Model {
-                id,
-                capabilities: vec!["review".into()],
-            })
-            .collect(),
+        quota: Some(allowance(requests, window_secs)),
+        models: ids.into_iter().map(review_model).collect(),
+    }
+}
+
+/// Store the client variable's name. Only the listener receives a provider key.
+pub(super) fn gateway(
+    model: String,
+    port: u16,
+    require_rattle: bool,
+    requests: u64,
+    window_secs: u64,
+) -> Provider {
+    Provider {
+        name: "rr".into(),
+        kind: Kind::Gateway,
+        require_rattle,
+        base_url: if port == 80 {
+            "http://127.0.0.1/v1".into()
+        } else {
+            format!("http://127.0.0.1:{port}/v1")
+        },
+        slots: 1,
+        api_key_env: Some("RR_CLIENT_KEY".into()),
+        quota: Some(allowance(requests, window_secs)),
+        models: vec![review_model(format!("openrouter/{model}"))],
     }
 }
 
@@ -376,11 +417,17 @@ pub(super) fn init(
     project: &Path,
     files: &[PathBuf],
     shared: &[PathBuf],
-    router: Option<Provider>,
+    cloud: Option<Provider>,
+    local: bool,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    if let Some(p) = &router {
+    const BASALT: &str = "http://127.0.0.1:9292/v1";
+    if let Some(p) = &cloud {
         p.validate()?;
+        ensure!(
+            !local || p.base_url != BASALT,
+            "the gateway and Basalt need distinct ports"
+        );
     }
     let root = project.canonicalize().context("open project")?;
     let jail = Jail::new(&root)?;
@@ -444,31 +491,32 @@ pub(super) fn init(
         tasks.push(make(
             "example".into(),
             example.into(),
-            if router.is_some() {
+            if cloud.is_some() {
                 "shareable"
             } else {
                 "private"
             },
         ));
     }
-    let mut pool = Pool {
-        quality_routing: false,
-        concurrency: 4,
-        providers: vec![Provider {
+    let mut providers = Vec::new();
+    if local {
+        providers.push(Provider {
             name: "basalt".into(),
             kind: Kind::Basalt,
             require_rattle: false,
-            base_url: "http://127.0.0.1:9292/v1".into(),
+            base_url: BASALT.into(),
             api_key_env: None,
             slots: 1,
             quota: None,
-            models: vec![Model {
-                id: "auto".into(),
-                capabilities: vec!["review".into()],
-            }],
-        }],
+            models: vec![review_model("auto".into())],
+        });
+    }
+    providers.extend(cloud);
+    let pool = Pool {
+        quality_routing: false,
+        concurrency: if local { 4 } else { 1 },
+        providers,
     };
-    pool.providers.extend(router);
     super::store::create_dir(dir)?;
     fs::write(dir.join("pool.json"), serde_json::to_vec_pretty(&pool)?)?;
     use std::io::Write;

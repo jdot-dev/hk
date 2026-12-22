@@ -31,13 +31,35 @@ pub(crate) enum Action {
         #[arg(long = "file", value_name = "PATH")]
         files: Vec<PathBuf>,
         /// Explicitly allow this file and its path to be shared when run with --allow-cloud.
-        #[arg(long = "share-file", value_name = "PATH", requires = "router_models")]
+        #[arg(long = "share-file", value_name = "PATH", requires = "cloud_route")]
         shared: Vec<PathBuf>,
-        /// Optional exact OmniRoute free model ID. Repeated IDs share one allowance.
-        #[arg(long = "router-model", value_name = "ID", requires = "requests")]
+        /// Add OmniRoute to Basalt. Repeated free model IDs share one allowance.
+        #[arg(
+            long = "router-model",
+            value_name = "ID",
+            group = "cloud_route",
+            requires = "requests"
+        )]
         router_models: Vec<String>,
-        /// Project request limit for the new router pool.
-        #[arg(long,requires="router_models",value_parser=clap::value_parser!(u64).range(1..))]
+        /// Use just RattleRoute on loopback. Give the same ID as RR_MODEL, without openrouter/.
+        #[arg(
+            long,
+            value_name = "VENDOR/MODEL:free",
+            group = "cloud_route",
+            requires = "requests"
+        )]
+        gateway_model: Option<String>,
+        /// Gateway listener port on 127.0.0.1 (default 20138).
+        #[arg(long, requires = "gateway_model", value_parser = clap::value_parser!(u16).range(1..))]
+        gateway_port: Option<u16>,
+        /// Refuse a gateway that does not report a native Rattle checker.
+        #[arg(long, requires = "gateway_model")]
+        require_rattle: bool,
+        /// Keep a local Basalt slot alongside the gateway, including for private files.
+        #[arg(long, requires = "gateway_model")]
+        with_basalt: bool,
+        /// Project request limit for the cloud route. The gateway keeps its own ledger.
+        #[arg(long,requires="cloud_route",value_parser=clap::value_parser!(u64).range(1..))]
         requests: Option<u64>,
         /// Duration of the project allowance, starting when the run begins.
         #[arg(long,requires="requests",value_parser=clap::value_parser!(u64).range(1..=31536000))]
@@ -131,13 +153,32 @@ impl Action {
                 files,
                 shared,
                 router_models,
+                gateway_model,
+                gateway_port,
+                require_rattle,
+                with_basalt,
                 requests,
                 window_secs,
             } => {
-                let router = requests.map(|count| {
-                    policy::router(router_models, count, window_secs.unwrap_or(86400))
+                let local = gateway_model.is_none() || with_basalt;
+                ensure!(
+                    local || files.is_empty(),
+                    "private --file inputs need a local route. Add --with-basalt or omit --gateway-model"
+                );
+                let cloud = requests.map(|count| {
+                    let window = window_secs.unwrap_or(86400);
+                    match gateway_model {
+                        Some(model) => policy::gateway(
+                            model,
+                            gateway_port.unwrap_or(20138),
+                            require_rattle,
+                            count,
+                            window,
+                        ),
+                        None => policy::router(router_models, count, window),
+                    }
                 });
-                policy::init(&dir, &project, &files, &shared, router)?;
+                policy::init(&dir, &project, &files, &shared, cloud, local)?;
             }
             Self::Run {
                 plan,
