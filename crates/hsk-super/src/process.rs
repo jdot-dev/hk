@@ -1,8 +1,8 @@
 use crate::run::atomic_bytes;
 use crate::{Worker, async_trait, elapsed_ms, outcome};
 use hsk_types::{
-    ErrorInfo, Status, TaskResult, TaskSpec, Usage, WorkerEvent, WorkerInfo, WorkerKind,
-    canonical_json, now_rfc3339,
+    AcceptCheck, ErrorInfo, Status, TaskResult, TaskSpec, Usage, WorkerEvent, WorkerInfo,
+    WorkerKind, canonical_json, now_rfc3339,
 };
 use nix::sys::signal::{Signal, killpg};
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid};
@@ -341,10 +341,27 @@ impl SubprocessWorker {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<TaskSpec>(&bytes).ok());
         let relocated = persisted.is_some_and(|p| p.workdir != spec.workdir);
-        let effective_path = if relocated || (spec.context_from_deps && !spec.depends_on.is_empty())
+        // The child needs output paths for its file nudges. Grading material belongs
+        // to the supervisor. This is data minimization, not a sandbox for local executables.
+        let private_checks = spec
+            .accept
+            .iter()
+            .any(|c| matches!(c, AcceptCheck::Exact { .. } | AcceptCheck::Judge { .. }));
+        let effective_path = if private_checks
+            || relocated
+            || (spec.context_from_deps && !spec.depends_on.is_empty())
         {
             let path = dir.join("spec.effective.json");
-            let effective = serde_json::to_vec(spec).map_err(std::io::Error::other)?;
+            let mut child_spec = spec.clone();
+            child_spec.accept.retain_mut(|check| match check {
+                AcceptCheck::Judge { .. } => false,
+                AcceptCheck::Exact { path, .. } => {
+                    *check = AcceptCheck::FileExists { path: path.clone() };
+                    true
+                }
+                _ => true,
+            });
+            let effective = serde_json::to_vec(&child_spec).map_err(std::io::Error::other)?;
             atomic_bytes(&path, &effective).map_err(std::io::Error::other)?;
             path
         } else {

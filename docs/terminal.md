@@ -12,6 +12,21 @@ Use `hk tui --demo` for a single synthetic frame. Use `hk tui` for a live sessio
 
 In Compose, use **Tab** to change fields, **Enter** to edit and **F6** to move between sections. **F7** previews the plan. **Ctrl+X** opens the launch review. Inspect the selected worker, route, work directory, context and costs before confirming. Planning with a live model can itself send prompts.
 
+## Make the decision visible
+
+In Compose, describe what you need the final worker to decide. These optional lines also work in the intent for `hk plan prompt` and the goal for `hk plan dag`.
+
+```text
+Compare retry.py with contract.md and give one decision.
+Decision: Can the retry change ship?
+Constraints: Keep the public API unchanged. Use only the supplied files.
+Required sections: Decision, Evidence, Rollback
+```
+
+Use **F7** to check the decision, sections, acceptance checks and judge setting. Edit the worker prompt if a constraint is missing. The planner asks once for a correction when a single deliverable leaves an input branch disconnected. Say “independent reports” for unrelated deliverables. Verify the graph again after manual changes.
+
+The section check recognizes up to eight distinct comma-separated Markdown headings. Use `## Decision` on its own line, then a first nonblank line of at least three words. Use the same format for each requested section. These checks establish structure. Check the substance yourself or select an explicit judge route. A judge can receive its criteria and input files. Keep private grading notes out of the worker-facing lines and review all outgoing text.
+
 ## Local configuration
 
 The live UI creates `~/.config/hsk/tui.toml` on first use. `--config PATH` selects another file. The `hsk` prefix is also used by the Rust crates and the compatible `hsk` command.

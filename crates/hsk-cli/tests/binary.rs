@@ -902,7 +902,8 @@ async fn three_node_dag_both_modes_preserves_specs_and_orders_starts() {
         assert_eq!(
             effective,
             format!(
-                "synthetic test\n\n<<<hsk-dep id=A token={token}>>>\ndependency answer\n\nFile: answer.txt\ndependency answer\n<<<end token={token}>>>\n\n<<<hsk-dep id=B token={token}>>>\ndependency answer\n\nFile: answer.txt\ndependency answer\n<<<end token={token}>>>"
+                "synthetic test\n\n{}\n\n<<<hsk-dep id=A token={token}>>>\nchecks=unchecked clipped=false\ndependency answer\n\nFile: answer.txt\n[same as answer]\n<<<end token={token}>>>\n\n<<<hsk-dep id=B token={token}>>>\nchecks=unchecked clipped=false\ndependency answer\n\nFile: answer.txt\n[same as answer]\n<<<end token={token}>>>",
+                hsk_super::DEPENDENCY_GUIDANCE
             )
         );
         for s in &specs {
@@ -1080,7 +1081,7 @@ async fn tui_dispatch_detaches_actual_two_node_dag_and_runs_source_sees_done() {
         fs::read_to_string(launch.run_dir.join("tasks/second/prompt.effective.txt")).unwrap();
     assert!(
         effective.contains("<<<hsk-dep id=first token=")
-            && effective.contains("\nmock final answer\n<<<end token=")
+            && effective.contains("checks=unchecked clipped=false\nmock final answer\n\nFile: answer.txt\n[same as answer]\n<<<end token=")
     );
     accounting(&launch.run_dir, &["first", "second"]);
     assert!(launch.run_dir.join("hsk.log").exists());
@@ -1321,7 +1322,7 @@ fn write_route_config(root: &Path, router: &str, local: &str) -> PathBuf {
 async fn headless_prompt_and_dag_use_real_binary() {
     let temp = tempfile::tempdir().unwrap();
     let prompt = MockServer::start(MockConfig {
-        default_answer: "## Goal\nA generated task".into(),
+        default_answer: "## Goal\nA generated task\n## Output file\nreport.md".into(),
         ..Default::default()
     })
     .await
@@ -1350,7 +1351,7 @@ async fn headless_prompt_and_dag_use_real_binary() {
     success(&run);
     assert_eq!(
         fs::read_to_string(out).unwrap().trim(),
-        "## Goal\nA generated task"
+        "## Goal\nA generated task\n## Output file\nreport.md"
     );
     assert!(String::from_utf8_lossy(&run.stderr).contains("Snippet docids:"));
     let draft = json!({"nodes":[
@@ -1623,6 +1624,18 @@ async fn headless_context_and_explicit_route_mappings() {
         assert!(!task.prompt.contains("BODY MUST"));
         assert!(task.prompt.contains("\\u003ctext\\u003e"));
     }
+    // The prompt command receives Markdown, separately from the DAG planner's JSON.
+    let prompt = MockServer::start(
+        serde_json::from_value(json!({"models":[{"id":"planner"}],
+        "default_answer":"Write report.md."}))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let new_config = toml::to_string(&config)
+        .unwrap()
+        .replace(mock.base_url(), prompt.base_url());
+    fs::write(&path, new_config).unwrap();
     let run = output(
         hsk()
             .env("HOME", temp.path())
@@ -1652,6 +1665,7 @@ async fn headless_context_and_explicit_route_mappings() {
     success(&run);
     assert!(!run.stdout.is_empty());
     assert!(String::from_utf8_lossy(&run.stderr).contains("Snippet docids: doc-42"));
+    fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
     let bad = output(
         hsk()
             .env("HOME", temp.path())
@@ -1682,7 +1696,7 @@ async fn headless_context_and_explicit_route_mappings() {
 #[tokio::test]
 async fn headless_paid_plan_and_probe_gate_before_requests() {
     let temp = tempfile::tempdir().unwrap();
-    let mock = MockServer::start(serde_json::from_value(json!({"models":[{"id":"priced:free","pricing":{"input":1}},{"id":"unpriced-model"}],"default_answer":"generated"})).unwrap()).await.unwrap();
+    let mock = MockServer::start(serde_json::from_value(json!({"models":[{"id":"priced:free","pricing":{"input":1}},{"id":"unpriced-model"}],"default_answer":"Write report.md."})).unwrap()).await.unwrap();
     let empty = MockServer::start(serde_json::from_value(json!({"models":[]})).unwrap())
         .await
         .unwrap();

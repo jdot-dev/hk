@@ -2883,3 +2883,39 @@ fn cached_run_counts_drop_a_sibling_when_its_recorded_board_becomes_private() {
     );
     assert_eq!(app.runs[0].counts.tasks, 1);
 }
+
+#[test]
+fn compose_prepares_only_visible_section_checks_and_preserves_judge_on_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut app = App::new(config(temp.path()), temp.path().into(), 1000);
+    routes(&mut app, Cost::Free);
+    app.compose.route = "mock".into();
+    app.config.judge_route = "mock".into();
+    app.compose.intent = "Keep the scoring notes private.\nRequired sections: Hidden".into();
+    app.compose.generated =
+        "Choose a release. Write report.md\nRequired sections: Evidence, Rollback".into();
+    let original = app.specs().unwrap().remove(0);
+    let mut expected =
+        hsk_plan::prompt_acceptance(&app.compose.generated, Some(Path::new("report.md")));
+    assert_eq!(expected.len(), 5);
+    expected.push(hsk_types::AcceptCheck::Judge {
+        route: original.route.clone(),
+        criteria: app.compose.intent.clone(),
+        inputs: vec![],
+    });
+    assert_eq!(original.accept, expected);
+    assert!(!original.prompt.contains("Hidden"));
+    app.compose.generated = "Write report.md\nRequired sections: Risks".into();
+    let edited = app.specs().unwrap().remove(0);
+    assert_eq!(edited.accept.len(), 5);
+    assert!(
+        matches!(&edited.accept[3], hsk_types::AcceptCheck::MarkdownSection { heading, .. } if heading == "Risks")
+    );
+    assert_eq!(edited.accept.last(), original.accept.last());
+    let mut draft = dag();
+    draft.nodes[1].prompt.push_str("\nRequired sections: Risks");
+    app.compose.draft = Some(draft);
+    let specs = app.specs().unwrap();
+    assert_eq!(specs[0].accept.len(), 3);
+    assert_eq!(specs[1].accept, edited.accept);
+}

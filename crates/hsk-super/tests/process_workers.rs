@@ -94,6 +94,40 @@ fn subprocess(root: &Path, body: &str) -> SubprocessWorker {
 }
 
 #[tokio::test]
+async fn child_spec_keeps_output_paths_and_omits_grading_material() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let (mut task, events) = prepare(root);
+    task.accept = vec![
+        AcceptCheck::Exact {
+            path: "report.md".into(),
+            expected: "private-reference".into(),
+        },
+        AcceptCheck::Judge {
+            route: ModelRoute {
+                model: "private-judge".into(),
+                ..task.route.clone()
+            },
+            criteria: "private-criteria".into(),
+            inputs: vec!["report.md".into()],
+        },
+    ];
+    let submitted = events.parent().unwrap().join("spec.json");
+    let original = canonical_json(&task);
+    fs::write(&submitted, &original).unwrap();
+    let worker = subprocess(root, r#"cp "$1" observed.json && cp fixture.json "$3""#);
+    let result = worker.run(task, events, CancellationToken::new()).await;
+    assert_eq!(result.status, Status::Done);
+    let observed = fs::read_to_string(root.join("observed.json")).unwrap();
+    let child: TaskSpec = serde_json::from_str(&observed).unwrap();
+    assert!(!observed.contains("private-"));
+    assert!(
+        matches!(&child.accept[..], [AcceptCheck::FileExists { path }] if path == Path::new("report.md"))
+    );
+    assert_eq!(fs::read_to_string(submitted).unwrap(), original);
+}
+
+#[tokio::test]
 async fn subprocess_success_and_all_placeholders() {
     let temp = TempDir::new().unwrap();
     let (spec, events) = prepare(temp.path());

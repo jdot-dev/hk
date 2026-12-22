@@ -70,6 +70,8 @@ pub(super) struct Job {
     pub receipt_hash: Option<String>,
     pub answer_hash: Option<String>,
     pub accepted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<hsk_types::ReviewVerdict>,
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
@@ -99,6 +101,10 @@ fn zero(n: &u64) -> bool {
 }
 
 impl Job {
+    pub fn pending_correction(&self) -> bool {
+        self.phase == Phase::Queued && self.accepted == Some(false) && self.receipt_hash.is_some()
+    }
+
     pub fn dir(&self, id: &str) -> PathBuf {
         PathBuf::from(format!("attempts/{id}/{}", self.attempt))
     }
@@ -196,6 +202,9 @@ pub(super) struct Project {
     pub path: PathBuf,
     pub plan: Plan,
     pub jobs: Vec<Job>,
+    // First rejected answer per task, derived from the synced journal. A 429
+    // or refusal can change the latest reservation without losing this evidence.
+    pub corrections: BTreeMap<usize, Job>,
     pub budgets: Vec<Budget>,
     pub decision: Option<Decision>,
     pub active: bool,
@@ -241,16 +250,23 @@ impl Project {
         let active = journal.is_some() || busy(&lock)?;
         // Canonicalizing all prompts together would make two extra full-size copies.
         let task_hashes: Vec<_> = plan.tasks.iter().map(hash).collect();
-        let plan_hash = hash(&(
+        let fields = (
             &plan.schema,
             &plan.run_id,
             &plan.pool,
             plan.cloud,
             task_hashes,
-        ));
+        );
+        // Keep pre-correction manifests readable and bind new authority to this run.
+        let plan_hash = if plan.repair_once {
+            hash(&(fields, "repair_once"))
+        } else {
+            hash(&fields)
+        };
         Ok(Self {
             path: path.canonicalize()?,
             jobs: vec![Job::default(); plan.tasks.len()],
+            corrections: BTreeMap::new(),
             budgets: vec![],
             plan_hash,
             plan,
@@ -370,6 +386,13 @@ impl Project {
                 if let Some(row) = job {
                     let (i, job) = *row;
                     ensure!(job.provider == provider, "inconsistent reservation");
+                    if job.pending_correction() {
+                        ensure!(
+                            self.plan.repair_once && !self.corrections.contains_key(&i),
+                            "unexpected correction in journal"
+                        );
+                        self.corrections.insert(i, job.clone());
+                    }
                     *self.jobs.get_mut(i).context("invalid task")? = job;
                 }
             }
@@ -422,8 +445,32 @@ impl Project {
 
     /// Verify the actual attempt recorded at dispatch and its output before reuse or sign-off.
     pub fn evidence(&self, i: usize) -> Result<(String, TaskResult)> {
+        if let Some(first) = self.corrections.get(&i)
+            && first.attempt != self.jobs[i].attempt
+        {
+            self.evidence_for(i, first)?;
+        }
+        self.evidence_for(i, &self.jobs[i])
+    }
+
+    pub fn correction_hint(&self, i: usize) -> Result<Option<&'static str>> {
+        let Some(first) = self.corrections.get(&i) else {
+            return Ok(None);
+        };
         let t = &self.plan.tasks[i];
-        let row = &self.jobs[i];
+        ensure!(
+            self.plan.repair_once && super::policy::repairable(t),
+            "unauthorized correction"
+        );
+        let (_, previous) = self.evidence_for(i, first)?;
+        Ok(Some(
+            super::policy::correction(t, &previous)
+                .context("correction requires a rejected answer")?,
+        ))
+    }
+
+    fn evidence_for(&self, i: usize, row: &Job) -> Result<(String, TaskResult)> {
+        let t = &self.plan.tasks[i];
         let path = self.path.join(row.evidence(&t.id));
         let receipt: Receipt = read(&path.join("receipt.json"))?;
         let spec: TaskSpec = read(&path.join("spec.json"))?;
@@ -468,6 +515,7 @@ impl Project {
                 && row.receipt_hash.as_ref().is_none_or(|s| {
                     *s == digest
                         && row.accepted == result.accepted
+                        && row.verdict == hsk_types::ReviewVerdict::from_result(t, &result)
                         && row
                             .sample
                             .as_ref()
@@ -475,7 +523,10 @@ impl Project {
                         && row.answer_hash == result.final_text.as_ref().map(|s| hash(&s.trim()))
                         && (row.phase != Phase::Done
                             || result.status == Status::Done
-                                && (t.accept.is_empty() || result.accepted == Some(true)))
+                                && (t.accept.is_empty()
+                                    || result.accepted == Some(true)
+                                    || (result.accepted.is_none()
+                                        && row.verdict == Some(hsk_types::ReviewVerdict::Unknown))))
                 }),
             "receipt mismatch for {}",
             t.id

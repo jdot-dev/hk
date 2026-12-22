@@ -510,3 +510,64 @@ fn model_defaults_are_explicit_and_do_not_silently_override_a_profile() {
     press(&mut app, F(6));
     assert_eq!(app.compose.field, Field::Intent);
 }
+
+#[test]
+fn compose_shows_editable_requirements_and_check_scope_on_small_frames() {
+    let mut app = compose();
+    app.theme.ascii = true;
+    app.compose.draft = None;
+    app.compose.intent.clear();
+    app.compose.generated.clear();
+    let start = paint(&mut app, 60, 16);
+    start.position("Required sections: Evidence, Risks");
+    app.compose.intent = "Private scoring notes and token=synthetic-only".into();
+    app.compose.generated = "## Goal\nChoose a rollback strategy\n## Output file\nreport.md\n## Acceptance check\nRequired sections: Evidence, Rollback".into();
+    app.config.judge_route.clear();
+    press(&mut app, F(7));
+    for (width, height) in [(60, 16), (80, 24), (120, 36)] {
+        let page = paint(&mut app, width, height);
+        page.position("Decision  Choose a rollback strategy");
+        page.position("Sections  Evidence, Rollback");
+        page.position("File + headings + section text");
+        page.position("No fact review");
+        assert!(!page.lines.join("\n").contains("synthetic-only"));
+    }
+    let page = paint(&mut app, 60, 16);
+    page.click(&mut app, "Sections  Evidence");
+    assert_eq!(app.compose.field, Field::Prompt);
+    assert!(app.editing && !app.compose.expanded);
+    assert!(app.compose.generated[app.compose.position()..].starts_with("Evidence, Rollback"));
+    press(&mut app, Char('X'));
+    paint(&mut app, 60, 16).position("Required sections: XEvidence, Rollback");
+    press(&mut app, Esc);
+    press(&mut app, F(7));
+    let page = paint(&mut app, 60, 16);
+    page.click(&mut app, "Decision  Choose");
+    assert!(app.editing && app.compose.generated[app.compose.position()..].starts_with("Choose"));
+}
+
+#[test]
+fn compose_dag_preview_tracks_selected_output_and_terminal_judge() {
+    let mut app = compose();
+    app.config.judge_route = "private-review-route".into();
+    let draft = app.compose.draft.as_mut().unwrap();
+    for node in &mut draft.nodes {
+        node.prompt = "Decision: What changed?\nRequired sections: Evidence, Risks".into();
+        node.output_file = Some("report.md".into());
+    }
+    draft.nodes[0].output_file = Some("worker.rs".into());
+    press(&mut app, F(7));
+    let first = paint(&mut app, 60, 16);
+    first.position("Sections need Markdown output");
+    first.position("No fact review");
+    for _ in 0..3 {
+        press(&mut app, Right);
+    }
+    let last = paint(&mut app, 60, 16);
+    last.position("Sections  Evidence, Risks");
+    last.position("File + headings + section text");
+    last.position("Model judge requested");
+    assert!(!last.lines.join("\n").contains("private-review-route"));
+    last.click(&mut app, "Sections  Evidence");
+    assert_eq!((app.compose.node, app.compose.field), (3, Field::Prompt));
+}

@@ -742,3 +742,327 @@ fn goal_inputs_handle_extensionless_and_absolute_inside_jail() {
         vec![std::path::PathBuf::from("README"), "notes.md".into()]
     );
 }
+
+#[tokio::test]
+async fn missing_branch_gets_one_repair_and_transitive_coverage_counts() {
+    let disconnected = json!({"nodes":[node("a",&[]), node("b",&[]), node("final",&["a"])]});
+    let joined = json!({"nodes":[node("a",&[]),node("b",&[]),node("review",&["a","b"]),node("final",&["review"])]});
+    let h = Harness::replies(vec![disconnected.to_string(), joined.to_string()]).await;
+    let draft = h.plan(PlanLimits::default()).await.unwrap();
+    assert_eq!(draft.nodes.last().unwrap().depends_on, ["review"]);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2);
+    let repair = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(repair.contains("Missing: b"), "{repair}");
+
+    let h = Harness::replies(vec![disconnected.to_string()]).await;
+    let mut independent = plan_dag(
+        &h.client,
+        "planner",
+        "Write three independent reports.",
+        &h.ctx(),
+        &Templates::default(),
+        PlanLimits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.requests().len(), 1);
+    independent.nodes.last_mut().unwrap().depends_on.clear();
+    assert_eq!(
+        to_specs(&independent, &draft_defaults(h.dir.path()))
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+fn passes_sections(checks: &[hsk_types::AcceptCheck], report: &str) -> bool {
+    checks.iter().all(|check| match check {
+        hsk_types::AcceptCheck::MarkdownSection { heading, .. } => {
+            hsk_types::has_markdown_section(report, heading)
+        }
+        _ => true,
+    })
+}
+
+#[tokio::test]
+async fn missing_rollback_fails_even_on_a_long_report_and_an_empty_heading() {
+    let h = Harness::replies(vec![
+        "Compare both configs and cite both keys. Write report.md.".into(),
+    ])
+    .await;
+    let generated = generate_prompt(
+        &h.client,
+        "mock",
+        "Compare both configs, cite both keys and include rollback steps.",
+        &h.ctx(),
+        &Templates::default(),
+    )
+    .await
+    .unwrap();
+    assert!(generated.prompt.contains("Required sections: Rollback"));
+    assert_eq!(generated.accept.len(), 4);
+    let incomplete = "## Findings\nBoth retry values changed. Retries = 5 and timeout = 10.\n";
+    assert!(!passes_sections(&generated.accept, incomplete));
+    assert!(!passes_sections(
+        &generated.accept,
+        &format!("{incomplete}## Rollback\n\n## Other\nRestore the previous values.")
+    ));
+    assert!(!passes_sections(
+        &generated.accept,
+        &format!("{incomplete}## Rollback\nTBD")
+    ));
+    assert!(passes_sections(
+        &generated.accept,
+        &format!("{incomplete}## Rollback\r\n\r\nRestore the previous values.")
+    ));
+}
+
+#[tokio::test]
+async fn only_answer_carries_public_sections_and_private_judge_criteria_stay_private() {
+    let h = Harness::replies(vec![valid().to_string()]).await;
+    let draft = plan_dag(
+        &h.client,
+        "mock",
+        "Write one report.\nRequired sections: Evidence, C++ (risks)",
+        &h.ctx(),
+        &Templates::default(),
+        PlanLimits::default(),
+    )
+    .await
+    .unwrap();
+    let mut defaults = draft_defaults(h.dir.path());
+    defaults.goal = "Private grading instructions.\nRequired sections: Secret".into();
+    defaults.judge_route = defaults.route_for_free.clone();
+    let specs = to_specs(&draft, &defaults).unwrap();
+    assert_eq!(specs[0].accept.len(), 3);
+    assert!(!specs[0].prompt.contains("Required sections"));
+    assert!(
+        specs[1]
+            .prompt
+            .contains("Required sections: Evidence, C++ (risks)")
+    );
+    assert!(specs.iter().all(|s| !s.prompt.contains("Secret")));
+    assert_eq!(specs[1].accept.len(), 6);
+    assert!(passes_sections(
+        &specs[1].accept,
+        "# Evidence\nThe compiler failed here.\n## C++ (risks)\nThe allocator may leak."
+    ));
+    assert!(!passes_sections(
+        &specs[1].accept,
+        "# Evidence\nThe compiler failed here.\n## C risks\nThe allocator may leak."
+    ));
+    let edited = "Required sections: Scope, Evidence";
+    assert_eq!(
+        prompt_acceptance(edited, Some(std::path::Path::new("report.md"))).len(),
+        5
+    );
+    assert_eq!(
+        prompt_acceptance(edited, Some(std::path::Path::new("code.rs"))).len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn named_inputs_must_survive_without_broadcasting_the_goal_to_workers() {
+    let mut corrected = valid();
+    corrected["nodes"][0]["prompt"] = json!("Inspect a.toml and write a.md.");
+    corrected["nodes"][1]["prompt"] = json!("Compare with b.toml and write b.md.");
+    let h = Harness::replies(vec![valid().to_string(), corrected.to_string()]).await;
+    for file in ["a.toml", "b.toml"] {
+        std::fs::write(h.dir.path().join(file), "value = 1").unwrap();
+    }
+    let draft = plan_dag(
+        &h.client,
+        "mock",
+        "Compare a.toml and b.toml. Internal tracking ID 748.",
+        &h.ctx(),
+        &Templates::default(),
+        PlanLimits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(h.requests().len(), 2);
+    assert!(!draft.nodes[0].prompt.contains("b.toml"));
+    assert!(draft.nodes.iter().all(|n| !n.prompt.contains("748")));
+    let h = Harness::replies(vec!["Write a report.".into()]).await;
+    let bad = generate_prompt(
+        &h.client,
+        "mock",
+        "Compare both configs",
+        &h.ctx(),
+        &Templates::default(),
+    )
+    .await;
+    assert!(matches!(bad, Err(PlanError::Invalid { .. })));
+}
+
+#[tokio::test]
+async fn retry_decision_repairs_the_missing_contract_branch_and_requires_rollback() {
+    let mut retry = node("implementation", &[]);
+    retry["prompt"] = json!("Inspect retry.py and write implementation.md.");
+    let mut contract = node("contract", &[]);
+    contract["prompt"] = json!("Read contract.md and write requirements.md.");
+    let answer = node("decision", &["implementation"]);
+    let broken = json!({"nodes": [retry, contract, answer]});
+    let mut fixed = broken.clone();
+    fixed["nodes"][2]["depends_on"] = json!(["implementation", "contract"]);
+    // The sole sink must receive the requirements regardless of serialization order.
+    fixed["nodes"].as_array_mut().unwrap().swap(0, 2);
+    let h = Harness::replies(vec![broken.to_string(), fixed.to_string()]).await;
+    std::fs::write(h.dir.path().join("retry.py"), "MAX_RETRIES = 5").unwrap();
+    std::fs::write(h.dir.path().join("contract.md"), "At most three retries.").unwrap();
+    let draft = plan_dag(
+        &h.client,
+        "mock",
+        "Compare both retry.py and contract.md. Give one decision and a rollback step.",
+        &h.ctx(),
+        &Templates::default(),
+        PlanLimits::default(),
+    )
+    .await
+    .unwrap();
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2);
+    let repair = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(repair.contains("Missing: contract"), "{repair}");
+    let specs = to_specs(&draft, &draft_defaults(h.dir.path())).unwrap();
+    let decision = &specs[0];
+    assert_eq!(decision.id, "decision");
+    assert_eq!(decision.depends_on, ["implementation", "contract"]);
+    assert!(decision.prompt.contains("Compare the supplied evidence"));
+    assert_eq!(
+        required_sections(&decision.prompt),
+        ["Decision", "Rollback"]
+    );
+    assert!(!passes_sections(
+        &decision.accept,
+        "## Rollback\nRestore the previous retry limit."
+    ));
+    assert!(
+        specs[1..]
+            .iter()
+            .all(|s| required_sections(&s.prompt).is_empty())
+    );
+    assert!(
+        decision
+            .accept
+            .contains(&hsk_types::AcceptCheck::MarkdownSection {
+                path: "decision.md".into(),
+                heading: "Rollback".into(),
+            })
+    );
+    let answer = "# Decision\nReject the change. Five retries exceed the contract limit of three.";
+    assert!(!passes_sections(&decision.accept, answer));
+    assert!(passes_sections(
+        &decision.accept,
+        &format!("{answer}\n## Rollback\nRestore the previous retry limit.")
+    ));
+}
+
+#[tokio::test]
+async fn public_decision_and_constraints_survive_without_private_judge_material() {
+    let decision = "Decision: Can the release ship?";
+    let constraints = "Constraints: Keep the public API unchanged.";
+    let intent = format!("{decision}\n{constraints}\nInternal tracking ID 748.");
+    let response = format!("{decision}\nWrite release.md.");
+    let h = Harness::replies(vec![response]).await;
+    let single = generate_prompt(&h.client, "mock", &intent, &h.ctx(), &Templates::default())
+        .await
+        .unwrap();
+    let h = Harness::replies(vec![valid().to_string()]).await;
+    let draft = plan_dag(
+        &h.client,
+        "mock",
+        &intent,
+        &h.ctx(),
+        &Templates::default(),
+        PlanLimits::default(),
+    )
+    .await
+    .unwrap();
+    let mut defaults = draft_defaults(h.dir.path());
+    defaults.goal = "Decision: Private score threshold.\nConstraints: Judge only.".into();
+    defaults.judge_route = defaults.route_for_free.clone();
+    let specs = to_specs(&draft, &defaults).unwrap();
+    for message in [&single.prompt, &specs[1].prompt] {
+        assert_eq!(message.matches(decision).count(), 1);
+        assert_eq!(message.matches(constraints).count(), 1);
+        assert!(!message.contains("748"));
+    }
+    assert!(!specs[0].prompt.contains(decision));
+    assert!(!specs[0].prompt.contains(constraints));
+    assert!(
+        specs
+            .iter()
+            .all(|s| !s.prompt.contains("Private score") && !s.prompt.contains("Judge only"))
+    );
+    assert!(
+        matches!(specs[1].accept.last(), Some(hsk_types::AcceptCheck::Judge { criteria, .. }) if criteria == &defaults.goal)
+    );
+}
+
+#[tokio::test]
+async fn eight_distinct_sections_are_checked_and_a_ninth_is_rejected() {
+    let eight = "Required sections: A, B, C, D\nRequired sections: a, E, F, G, H";
+    let h = Harness::replies(vec!["Write report.md.".into()]).await;
+    let generated = generate_prompt(&h.client, "mock", eight, &h.ctx(), &Templates::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        required_sections(&generated.prompt),
+        ["A", "B", "C", "D", "E", "F", "G", "H"]
+    );
+    assert_eq!(
+        generated
+            .accept
+            .iter()
+            .filter(|c| matches!(c, hsk_types::AcceptCheck::MarkdownSection { .. }))
+            .count(),
+        8
+    );
+    let nine = format!("{eight}, I");
+    let generated = generate_prompt(&h.client, "mock", &nine, &h.ctx(), &Templates::default())
+        .await
+        .unwrap_err();
+    let mut edited: DagDraft = serde_json::from_value(valid()).unwrap();
+    edited.nodes[1].prompt = format!("Write report.md.\n{nine}");
+    let converted = to_specs(&edited, &draft_defaults(h.dir.path())).unwrap_err();
+    for error in [generated, converted] {
+        assert!(
+            matches!(error, PlanError::Invalid { reasons } if reasons.iter().any(|reason| reason.contains("at most eight")))
+        );
+    }
+}
+
+#[tokio::test]
+async fn lookalike_paths_do_not_satisfy_a_named_input() {
+    let mut broken = valid();
+    broken["nodes"][0]["prompt"] =
+        json!("Read other_retry.py, old/retry.py, retry.py.bak and retry.py2. Write a.md.");
+    let mut fixed = valid();
+    fixed["nodes"][0]["prompt"] = json!("Read `./retry.py`. Write a.md.");
+    let h = Harness::replies(vec![broken.to_string(), fixed.to_string()]).await;
+    std::fs::write(h.dir.path().join("retry.py"), "MAX_RETRIES = 5").unwrap();
+    let draft = plan_dag(
+        &h.client,
+        "mock",
+        "Inspect retry.py.",
+        &h.ctx(),
+        &Templates::default(),
+        PlanLimits::default(),
+    )
+    .await
+    .unwrap();
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2);
+    let repair = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(repair.contains("omit 1 named project file"), "{repair}");
+    assert!(draft.nodes[0].prompt.contains("./retry.py"));
+}

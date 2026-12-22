@@ -39,6 +39,8 @@ Look for `"success":true`, `"total_model_requests":4` and `"receipts_verified":4
 
 Open `pool.json` and `tasks.jsonl` inside the plan directory. The example asks a worker to review an unlimited retry policy. The preview shows which routes can handle it and which content may leave your machine. `unchecked` means the preview skipped network probes.
 
+For a real review, give HK **one decision and the files needed to make it**. The [two-file walkthrough](docs/swarm.md#1-inspect-the-prompt-offline) compares a retry function with its contract. HK checks the lines a worker cites and flags defects and missing evidence. For questions with a known answer, use a [private reference](docs/swarm.md#check-a-known-answer).
+
 | To do this | Start here |
 | --- | --- |
 | Compose tasks and inspect a dependency graph | `hk tui`, then **2** |

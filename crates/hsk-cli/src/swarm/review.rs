@@ -7,6 +7,7 @@ use super::{
 use crate::brief::safe_id;
 use anyhow::{Context, Result, ensure};
 use hsk_tui::swarm::{Board, Row};
+use hsk_types::{ReviewBrief, ReviewVerdict, check_scope};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -51,6 +52,11 @@ struct Counts {
     rejected: usize,
     interrupted: usize,
     unchecked: usize,
+    basic: usize,
+    findings: usize,
+    unknown: usize,
+    corrections: usize,
+    check_scopes: BTreeMap<&'static str, usize>,
     review: usize,
 }
 
@@ -89,16 +95,28 @@ impl Project {
         let mut task_rows = vec![];
         let mut jobs = vec![];
         let mut exceptions = vec![];
-        for (t, j) in plan.tasks.iter().zip(&self.jobs) {
+        for (i, (t, j)) in plan.tasks.iter().zip(&self.jobs).enumerate() {
+            let first = self.corrections.get(&i);
+            counts.corrections += usize::from(first.is_some_and(|r| r.attempt < j.attempt));
             let local = private.contains(&t.id);
             let eligible = candidates(plan, t, local);
+            let scope = check_scope(&t.accept);
+            *counts.check_scopes.entry(scope).or_default() += 1;
             let mut reason = j.detail.clone();
+            let verdict = j.verdict.map_or("", ReviewVerdict::as_str);
             let state = match j.phase {
                 Phase::Done => {
                     counts.done += 1;
-                    if j.accepted.is_none() {
+                    if scope == "unchecked" {
                         counts.unchecked += 1;
+                    } else if scope == "basic" {
+                        counts.basic += 1;
+                        reason = "basic checks only".into();
+                    } else if matches!(scope, "format" | "pattern") {
+                        reason = format!("{scope} checks only");
                     }
+                    counts.findings += usize::from(j.verdict == Some(ReviewVerdict::Fail));
+                    counts.unknown += usize::from(j.verdict == Some(ReviewVerdict::Unknown));
                     if conflicts.contains(&t.id) {
                         reason = "disagreement".into();
                     }
@@ -145,7 +163,10 @@ impl Project {
             };
             let attention = matches!(state, "failed" | "rejected" | "interrupted")
                 || (state == "done"
-                    && (conflicts.contains(&t.id) || j.accepted.is_none())
+                    && (conflicts.contains(&t.id)
+                        || j.accepted.is_none()
+                        || matches!(scope, "basic" | "format" | "pattern")
+                        || j.verdict == Some(ReviewVerdict::Fail))
                     && self.decision.is_none());
             let receipt = j
                 .receipt_hash
@@ -156,11 +177,15 @@ impl Project {
             let cap = capability(t);
             if attention {
                 counts.review += 1;
-                exceptions
-                    .push(json!({"id":t.id,"issue":reason,"receipt":receipt,"group":group(t)}));
+                exceptions.push(
+                    json!({"id":t.id,"issue":reason,"receipt":receipt,"group":group(t),
+                        "check_scope":scope,"verdict":j.verdict}),
+                );
             }
             jobs.push(json!({"id":t.id,"state":state,"attempt":j.attempt,"provider":provider,"model":j.model,
                 "private":local,"capability":cap,"reason":reason,"receipt":receipt,"accepted":j.accepted,
+                "check_scope":scope,"verdict":j.verdict,
+                "correction_for":first.map(|r|r.evidence(&t.id).join("receipt.json")),
                 "gateway_ticket":j.ticket,"sample":j.sample,"eval_split":t.metadata.get("hk.eval_split"),
                 "eligible":eligible.iter().map(|&k|&plan.pool.providers[k].name).collect::<Vec<_>>()}));
             let detail = receipt.map_or_else(
@@ -169,16 +194,19 @@ impl Project {
             );
             task_rows.push(Row {
                 name: t.id.clone(),
-                status: if attention && state == "done" {
+                status: if !verdict.is_empty() && !conflicts.contains(&t.id) {
+                    verdict.into()
+                } else if attention && state == "done" {
                     reason.clone()
                 } else {
                     state.into()
                 },
-                summary: provider.cloned().unwrap_or_else(|| privacy.into()),
+                summary: format!("{scope}  /  {}", provider.map_or(privacy, String::as_str)),
                 remaining: None,
                 attention,
                 details: vec![
-                    format!("{privacy}  /  {cap}  /  attempt {}  /  {reason}", j.attempt),
+                    format!("{verdict} {scope}  /  {reason}"),
+                    format!("{privacy}  /  {cap}  /  attempt {}", j.attempt),
                     detail,
                     format!("Model    {}", j.model),
                     format!("Dependencies    {}", t.depends_on.join(", ")),
@@ -379,7 +407,7 @@ impl Project {
         let json = json!({"schema":"hk.swarm.status.v1","run_id":plan.run_id,"phase":phase,
             "cloud_enabled":plan.cloud,"spend_limit_usd":0,"reported_cloud_cost_usd":reported,"counts":counts,"providers":providers,"tasks":jobs,
             "disagreements":groups,"decision":self.decision,
-            "quality_routing":plan.pool.quality_routing, "evaluation":super::quality::report(self)});
+            "repair_once":plan.repair_once, "quality_routing":plan.pool.quality_routing, "evaluation":super::quality::report(self)});
         Snapshot {
             board,
             json,
@@ -390,10 +418,20 @@ impl Project {
 }
 
 fn fingerprint(p: &Project) -> String {
-    hash(&(&p.plan_hash, &p.jobs))
+    if p.corrections.is_empty() {
+        hash(&(&p.plan_hash, &p.jobs))
+    } else {
+        hash(&(&p.plan_hash, &p.jobs, &p.corrections))
+    }
 }
 
-pub(super) fn collect(dir: &Path, task: Option<&str>, offset: usize, limit: usize) -> Result<()> {
+pub(super) fn collect(
+    dir: &Path,
+    task: Option<&str>,
+    with_brief: bool,
+    offset: usize,
+    limit: usize,
+) -> Result<()> {
     let project = Project::open(dir, false)?;
     if let Some(id) = task {
         let i = project
@@ -405,15 +443,21 @@ pub(super) fn collect(dir: &Path, task: Option<&str>, offset: usize, limit: usiz
         let job = &project.jobs[i];
         ensure!(job.receipt_hash.is_some(), "no settled receipt for {id}");
         let (digest, result) = project.evidence(i)?;
-        println!(
-            "{}",
-            json!({"schema":"hk.swarm.answer.v1","run_id":project.plan.run_id,"id":id,
+        let mut answer = json!({"schema":"hk.swarm.answer.v1","run_id":project.plan.run_id,"id":id,
             "private":project.plan.private().contains(id),"group":group(&project.plan.tasks[i]),
             "attempt":job.attempt,"provider":project.plan.pool.providers[job.provider].name,"model":job.model,
             "receipt":job.evidence(id).join("receipt.json"),"receipt_sha256":digest,
             "state":job.phase,"reason":job.detail,"accepted":result.accepted,"usage":result.usage,
-            "untrusted_answer":result.final_text})
-        );
+            "check_scope":check_scope(&project.plan.tasks[i].accept),"verdict":job.verdict,
+            "correction_for":project.corrections.get(&i).map(|r|r.evidence(id).join("receipt.json")),
+            "untrusted_answer":result.final_text});
+        if with_brief {
+            // Extract only modeled worker inputs. Never print the full spec or acceptance checks.
+            let brief = ReviewBrief::from_prompt(&project.plan.tasks[i].prompt)
+                .map_err(|_| anyhow::anyhow!("this task has no structured review brief"))?;
+            answer["untrusted_brief"] = serde_json::to_value(brief)?;
+        }
+        println!("{answer}");
         return Ok(());
     }
     project.verify()?;
@@ -461,7 +505,7 @@ pub(super) fn approve(
     let mut project = Project::open(dir, true)?;
     ensure!(
         project.jobs.iter().all(|j| j.phase == Phase::Done),
-        "approval requires every task to finish and pass its configured checks"
+        "finish all tasks and resolve rejected answers before approval"
     );
     project.verify()?;
     ensure!(

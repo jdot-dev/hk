@@ -1430,17 +1430,12 @@ impl App {
         self.spec_request()?.build().map_err(|e| e.to_string())
     }
     fn spec_request(&self) -> Result<SpecRequest, String> {
-        let prompt = if self.compose.generated.trim().is_empty() {
-            &self.compose.intent
-        } else {
-            &self.compose.generated
-        };
         let draft = self.compose.draft.clone().unwrap_or_else(|| DagDraft {
             nodes: vec![DraftNode {
                 output_file: None,
                 id: "task".into(),
                 title: "Composed task".into(),
-                prompt: prompt.clone(),
+                prompt: self.compose.single_prompt().to_owned(),
                 depends_on: vec![],
                 tools: vec![
                     ToolName::ReadFile,

@@ -11,7 +11,10 @@ pub use effects::{
     SideEffects, TOOL_USES_FILE, attribute, model_family,
 };
 pub use process::{HermesWorker, OpenCodeWorker, SubprocessWorker};
-pub use run::{RunConfig, RunSummary, SuperError, run_all, summarize, summarize_tasks};
+pub use run::{
+    DEPENDENCY_GUIDANCE, RunConfig, RunSummary, SuperError, dependency_checks, dependency_excerpt,
+    run_all, summarize, summarize_tasks,
+};
 
 use hsk_types::{
     ErrorInfo, Status, TaskResult, TaskSpec, Usage, WorkerInfo, WorkerKind, now_rfc3339,

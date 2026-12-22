@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 mod acceptance;
+mod review;
+pub use review::{ReviewBrief, ReviewSource, ReviewVerdict};
 /// Shared capability-backed file jail.
 pub mod jail;
 pub use acceptance::*;
@@ -661,6 +663,11 @@ impl TaskSpec {
         }
         for check in &self.accept {
             check.validate()?;
+            if matches!(check, AcceptCheck::Review { .. }) {
+                ReviewBrief::from_prompt(&self.prompt).map_err(|why| SpecError::Json {
+                    message: why.into(),
+                })?;
+            }
         }
         Ok(())
     }

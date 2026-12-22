@@ -1,5 +1,6 @@
 //! Opt-in Free Swarm project commands. No daemon, profile changes or implicit reviewer calls.
 mod admission;
+mod brief;
 mod gateway;
 mod policy;
 mod privacy;
@@ -22,17 +23,13 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
-    /// Create a private-by-default review plan. Without files this creates one synthetic example.
+    /// Create a private-by-default review plan. With no inputs this creates one synthetic example.
     Init {
         dir: PathBuf,
         #[arg(long, default_value = ".")]
         project: PathBuf,
-        /// Snapshot a private project-relative text file. Repeat for each file.
-        #[arg(long = "file", value_name = "PATH")]
-        files: Vec<PathBuf>,
-        /// Explicitly allow this file and its path to be shared when run with --allow-cloud.
-        #[arg(long = "share-file", value_name = "PATH", requires = "cloud_route")]
-        shared: Vec<PathBuf>,
+        #[command(flatten)]
+        brief: brief::Brief,
         /// Add OmniRoute to Basalt. Repeated free model IDs share one allowance.
         #[arg(
             long = "router-model",
@@ -83,6 +80,9 @@ pub(crate) enum Action {
         /// Permit shareable prompts only if your gateway independently enforces zero spend.
         #[arg(long)]
         allow_cloud: bool,
+        /// Allow one fresh, budgeted attempt after a rejected review or exact answer.
+        #[arg(long)]
+        repair_once: bool,
         /// Stay in the foreground across quota resets and busy periods.
         #[arg(long, conflicts_with = "check")]
         wait: bool,
@@ -124,6 +124,9 @@ pub(crate) enum Action {
         /// Inspect one verified worker answer as untrusted JSON.
         #[arg(long)]
         task: Option<String>,
+        /// Include the original goal and source snapshots in the single-task view.
+        #[arg(long, requires = "task")]
+        with_brief: bool,
         /// First exception to include in a summary, starting at zero.
         #[arg(long, default_value_t = 0, conflicts_with = "task")]
         offset: usize,
@@ -150,8 +153,7 @@ impl Action {
             Self::Init {
                 dir,
                 project,
-                files,
-                shared,
+                brief,
                 router_models,
                 gateway_model,
                 gateway_port,
@@ -161,10 +163,6 @@ impl Action {
                 window_secs,
             } => {
                 let local = gateway_model.is_none() || with_basalt;
-                ensure!(
-                    local || files.is_empty(),
-                    "private --file inputs need a local route. Add --with-basalt or omit --gateway-model"
-                );
                 let cloud = requests.map(|count| {
                     let window = window_secs.unwrap_or(86400);
                     match gateway_model {
@@ -178,7 +176,7 @@ impl Action {
                         None => policy::router(router_models, count, window),
                     }
                 });
-                policy::init(&dir, &project, &files, &shared, cloud, local)?;
+                policy::init(&dir, &project, &brief, cloud, local)?;
             }
             Self::Run {
                 plan,
@@ -187,6 +185,7 @@ impl Action {
                 check,
                 probe,
                 allow_cloud,
+                repair_once,
                 wait,
                 json,
             } => {
@@ -194,6 +193,7 @@ impl Action {
                     &tasks.unwrap_or_else(|| plan.join("tasks.jsonl")),
                     &plan.join("pool.json"),
                     allow_cloud,
+                    repair_once,
                 )?;
                 if check {
                     return preview(&plan, json, probe, env, cancel).await;
@@ -256,9 +256,16 @@ impl Action {
             Self::Review {
                 dir,
                 task,
+                with_brief,
                 offset,
                 limit,
-            } => review::collect(&dir, task.as_deref(), offset, usize::from(limit))?,
+            } => review::collect(
+                &dir,
+                task.as_deref(),
+                with_brief,
+                offset,
+                usize::from(limit),
+            )?,
             Self::Approve {
                 dir,
                 digest,
@@ -291,6 +298,7 @@ async fn preview(
     let at = store::now();
     let mut budgets = vec![];
     let mut max_calls = 0u64;
+    let mut max_repairs = 0u64;
     if !json {
         let how = if probe {
             "metadata only"
@@ -298,7 +306,7 @@ async fn preview(
             "offline preview"
         };
         println!(
-            "Free Swarm    {how}    $0 spend limit    {} tasks",
+            "Free Swarm    {how}    $0 spend limit    Tasks {}",
             plan.tasks.len()
         );
     }
@@ -381,6 +389,12 @@ async fn preview(
             blocked += 1;
         }
         max_calls = max_calls.saturating_add(scheduler::turns(t));
+        let scope = hsk_types::check_scope(&t.accept);
+        let sources = hsk_types::ReviewBrief::from_prompt(&t.prompt)
+            .ok()
+            .map(|b| b.sources.len());
+        let repair = plan.repair_once && policy::repairable(t);
+        max_repairs += u64::from(repair);
         let bytes = t.prompt.len() + t.policy.system_prompt.len();
         let context = t.context_from_deps && !t.depends_on.is_empty();
         if !json {
@@ -394,7 +408,7 @@ async fn preview(
                     .join(", ")
             };
             println!(
-                "  {}   {}   {}   {bytes} B{}   {names}",
+                "  {}   {}   {}   {scope}{}   {bytes} B{}   {names}",
                 t.id,
                 capability(t),
                 if may_send {
@@ -402,23 +416,39 @@ async fn preview(
                 } else {
                     "local only"
                 },
+                sources.map_or(String::new(), |n| match n {
+                    0 => " (goal only)".into(),
+                    1 => " (1 source)".into(),
+                    _ => format!(" ({n} sources)"),
+                }),
                 if context { " + evidence" } else { "" }
             );
         }
         rows.push(json!({"id":t.id,"private":local,"capability":capability(t),"eligible":routes,"cloud_eligible":may_send,
             "ready":probe.then_some(available),"prompt_bytes":bytes,"dependencies":t.depends_on,"include_evidence":context,
-            "max_requests":scheduler::turns(t)}));
+            "check_scope":scope,"source_count":sources,"repair_once":repair,"max_requests":scheduler::turns(t)}));
     }
     if json {
         println!(
             "{}",
             json!({"offline":!probe,"spend_limit_usd":0,"cloud_enabled":plan.cloud,
+            "repair_once":plan.repair_once,"max_repair_requests":max_repairs,
             "max_requests_first_pass":max_calls,"blocked":blocked,"tasks":rows,"pool":plan.pool,"checks":checks})
         );
     } else {
         println!(
-            "{blocked} blocked. Up to {max_calls} requests on the first pass. Readiness is checked again at dispatch."
+            "{blocked} blocked. First pass request limit {max_calls}. Readiness is checked again at dispatch."
         );
+        if max_repairs > 0 {
+            println!(
+                "Additional requests for corrections: up to {max_repairs}, subject to the same limits."
+            );
+        }
+        if rows.iter().any(|r| r["check_scope"] == "evidence") {
+            println!(
+                "Evidence checks verify cited lines. Review the worker’s conclusion yourself."
+            );
+        }
         if plan.cloud {
             println!(
                 "Shareable tasks may send the system prompt, task text and eligible dependency evidence. The gateway must enforce zero spend."
@@ -485,6 +515,13 @@ fn print_status(project: Project, json: bool, tsv: bool) {
             println!(
                 "  {}   {}   {}   {}",
                 row.name, row.status, row.summary, row.details[0]
+            );
+        }
+        let c = &view.json["counts"];
+        if c["findings"] != 0 || c["unknown"] != 0 || c["basic"] != 0 {
+            println!(
+                "{} findings   {} unknown   {} with only basic checks",
+                c["findings"], c["unknown"], c["basic"]
             );
         }
         println!("{}", board.hint);

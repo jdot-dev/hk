@@ -39,6 +39,7 @@ pub(crate) enum Plan {
     Prompt {
         #[command(flatten)]
         inputs: Inputs,
+        /// Describe the task. Optional lines: Decision:, Constraints:, Required sections: Findings, Rollback.
         #[arg(long)]
         intent: String,
         #[arg(long)]
@@ -48,6 +49,7 @@ pub(crate) enum Plan {
     Dag {
         #[command(flatten)]
         inputs: Inputs,
+        /// Describe one deliverable or independent reports. Decision:, Constraints: and Required sections: lines guide the final worker.
         #[arg(long)]
         goal: String,
         #[arg(long)]
@@ -94,6 +96,21 @@ fn exact<'a>(catalog: &'a [Route], id: &str) -> Result<&'a Route> {
         .iter()
         .find(|r| r.id == id && r.supports_text())
         .with_context(|| format!("route {id:?} is not in the live catalog"))
+}
+fn show_checks(label: &str, checks: &[hsk_types::AcceptCheck]) {
+    let kinds = checks
+        .iter()
+        .map(hsk_types::AcceptCheck::kind)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let scope = hsk_types::check_scope(checks);
+    if kinds.is_empty() {
+        eprintln!("{label} checks: {scope}");
+    } else {
+        eprintln!("{label} checks: {scope} ({kinds})");
+    }
 }
 impl Plan {
     pub(crate) async fn run(self) -> Result<u8> {
@@ -272,6 +289,7 @@ impl Plan {
         }
         match planned.result {
             PlanResult::Prompt(prompt) => {
+                show_checks("Prompt", &prompt.accept);
                 if let Some(path) = output {
                     fs::write(path, &prompt.prompt)?;
                 } else {
@@ -302,6 +320,7 @@ impl Plan {
                 );
                 fs::create_dir_all(&dir)?;
                 for spec in specs {
+                    show_checks(&spec.id, &spec.accept);
                     let name = format!("{}.task.json", spec.id);
                     fs::write(dir.join(name), serde_json::to_vec_pretty(&spec)?)?;
                 }

@@ -21,16 +21,16 @@ impl Score {
     }
 }
 
-// Passing a file, length or absence check alone says little about the answer.
-// A project author must provide a positive content criterion to influence routing.
+// Ordinary patterns can describe only shape (for example "an integer").
+// Count them for routing only in an explicitly designated calibration set.
 fn ranks(task: &TaskSpec) -> bool {
-    task.accept
-        .iter()
-        .any(|check| matches!(check, AcceptCheck::MustMatch { .. }))
-        && !task
-            .metadata
-            .get("hk.eval_split")
-            .is_some_and(|s| s == "holdout")
+    let split = task.metadata.get("hk.eval_split").map(String::as_str);
+    split != Some("holdout")
+        && task.accept.iter().any(|check| match check {
+            AcceptCheck::Exact { .. } => true,
+            AcceptCheck::MustMatch { .. } => split == Some("calibration"),
+            _ => false,
+        })
 }
 
 #[derive(Default)]
@@ -54,6 +54,7 @@ impl Table {
             && job.receipt_hash.is_some()
             && matches!(job.phase, Phase::Done | Phase::Rejected)
             && ranks(task)
+            && !project.corrections.contains_key(&i)
             && let Some(passed) = job.accepted
         {
             self.0
@@ -88,6 +89,7 @@ impl Table {
 #[derive(Default)]
 struct Metrics {
     score: Score,
+    scopes: BTreeMap<&'static str, usize>,
     ranked: Score,
     unchecked: usize,
     inconclusive: usize,
@@ -108,7 +110,7 @@ impl Metrics {
 /// Latest terminal result per task. The provider budget separately includes prior attempts.
 pub(super) fn report(project: &Project) -> Vec<Value> {
     let mut groups = BTreeMap::new();
-    for (task, job) in project.plan.tasks.iter().zip(&project.jobs) {
+    for (i, (task, job)) in project.plan.tasks.iter().zip(&project.jobs).enumerate() {
         if !matches!(job.phase, Phase::Done | Phase::Rejected | Phase::Failed)
             || job.receipt_hash.is_none()
         {
@@ -120,6 +122,9 @@ pub(super) fn report(project: &Project) -> Vec<Value> {
             .map_or("work", String::as_str);
         let key = (job.provider, &job.model, capability(task), split);
         let m = groups.entry(key).or_insert_with(Metrics::default);
+        *m.scopes
+            .entry(hsk_types::check_scope(&task.accept))
+            .or_default() += 1;
         if job.phase == Phase::Failed {
             m.failed += 1;
             m.timed_out += usize::from(job.sample.as_ref().is_some_and(|s| s.timed_out));
@@ -132,7 +137,10 @@ pub(super) fn report(project: &Project) -> Vec<Value> {
             m.unchecked += 1;
         } else if let Some(passed) = job.accepted {
             m.score.observe(passed);
-            if project.plan.pool.quality_routing && ranks(task) {
+            if project.plan.pool.quality_routing
+                && ranks(task)
+                && !project.corrections.contains_key(&i)
+            {
                 m.ranked.observe(passed);
             }
             if let Some(s) = &job.sample {
@@ -149,7 +157,7 @@ pub(super) fn report(project: &Project) -> Vec<Value> {
         let tokens = (m.measured_checks == checked && checked > 0).then_some(m.checked_tokens);
         let per_pass = tokens.and_then(|n| n.checked_div(u64::from(passed)));
         json!({"provider":project.plan.pool.providers[k].name, "model":model, "capability":cap,
-            "split":split,"checked":checked,"passed":passed,"rejected":checked-passed,
+            "split":split,"check_scopes":m.scopes,"checked":checked,"passed":passed,"rejected":checked-passed,
             "unchecked":m.unchecked,"inconclusive":m.inconclusive,"failed":m.failed,"timeouts":m.timed_out,
             "rank_checks":m.ranked.checked,"rank_passed":m.ranked.passed,
             "checked_tokens":tokens,"tokens_per_pass":per_pass,

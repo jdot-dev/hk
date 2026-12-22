@@ -12,6 +12,15 @@ impl Field {
 }
 
 impl Compose {
+    /// The same editable text must drive the preview and the single-task spec.
+    pub(crate) fn single_prompt(&self) -> &str {
+        if self.generated.trim().is_empty() {
+            &self.intent
+        } else {
+            &self.generated
+        }
+    }
+
     pub(crate) fn value(&self, field: Field) -> &str {
         match field {
             Field::Intent => &self.intent,
@@ -42,6 +51,20 @@ impl Compose {
             .unwrap_or(at);
         start.min(at)..start.max(at)
     }
+}
+
+/// Jump to the editable directive, even if a heading also occurs in the task description.
+pub(crate) fn sections_at(text: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if let Some((label, rest)) = line.split_once(':')
+            && label.trim().eq_ignore_ascii_case("Required sections")
+        {
+            return Some(offset + line.len() - rest.trim_start().len());
+        }
+        offset += line.len();
+    }
+    None
 }
 
 fn cells(s: &str, ascii: bool) -> usize {

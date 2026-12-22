@@ -1,4 +1,6 @@
-use hsk_super::{RunConfig, Worker, async_trait, run_all, summarize};
+use hsk_super::{
+    DEPENDENCY_GUIDANCE, RunConfig, Worker, async_trait, dependency_excerpt, run_all, summarize,
+};
 use hsk_types::{
     ErrorInfo, LedgerEntry, Receipt, Status, TaskResult, TaskSpec, Usage, WorkerInfo, WorkerKind,
     now_rfc3339, sha256_hex,
@@ -169,7 +171,7 @@ async fn chain_context_sequence_original_receipts_and_pid() {
         .unwrap()
         .0;
     let expected = format!(
-        "prompt C\n\n<<<hsk-dep id=A token={token}>>>\nanswer A\n<<<end token={token}>>>\n\n<<<hsk-dep id=B token={token}>>>\nanswer B\n<<<end token={token}>>>"
+        "prompt C\n\n{DEPENDENCY_GUIDANCE}\n\n<<<hsk-dep id=A token={token}>>>\nchecks=unchecked clipped=false\nanswer A\n<<<end token={token}>>>\n\n<<<hsk-dep id=B token={token}>>>\nchecks=unchecked clipped=false\nanswer B\n<<<end token={token}>>>"
     );
     assert_eq!(calls[2].1, expected);
     assert_eq!(
@@ -279,8 +281,14 @@ async fn disabled_context_and_utf8_clipping() {
             spec(temp.path(), "A", &[]),
             serde_json::from_value(value).unwrap(),
         ];
+        fs::write(
+            temp.path().join("mirror.txt"),
+            format!("{}€tail", "x".repeat(7_999)),
+        )
+        .unwrap();
         let worker = Arc::new(Probe {
             long: true,
+            files: vec!["mirror.txt".into()],
             ..Default::default()
         });
         assert_eq!(
@@ -295,29 +303,80 @@ async fn disabled_context_and_utf8_clipping() {
             2
         );
         let calls = worker.calls.lock().unwrap();
-        assert_eq!(
-            calls[1].1,
-            if context {
-                {
-                    let token = calls[1]
-                        .1
-                        .split_once("token=")
-                        .unwrap()
-                        .1
-                        .split_once(">>>")
-                        .unwrap()
-                        .0;
-                    format!(
-                        "prompt B\n\n<<<hsk-dep id=A token={token}>>>\n{}\n<<<end token={token}>>>",
-                        "x".repeat(7999)
-                    )
-                }
-            } else {
-                "prompt B".into()
-            }
-        );
+        let prompt = &calls[1].1;
+        if context {
+            assert!(prompt.contains("checks=unchecked clipped=true"));
+            assert!(prompt.contains("[clipped]"));
+            assert_eq!(prompt.matches("€tail").count(), 1);
+            assert!(prompt.contains("File: mirror.txt\n[same clipped excerpt as answer]"));
+            assert!(!prompt.contains('�'));
+        } else {
+            assert_eq!(prompt, "prompt B");
+        }
     }
 }
+
+#[test]
+fn excerpt_respects_utf8_and_byte_budget_at_both_ends() {
+    let text = format!("A{}Z", "🦀".repeat(3_000));
+    for budget in [0, 1, 12, 13, 15, 100, 7_999, 8_000, 20_000] {
+        let (answer, clipped) = dependency_excerpt(&text, budget);
+        assert!(clipped && answer.len() <= budget.min(8_000));
+        if budget >= 13 {
+            assert!(answer.starts_with('A') && answer.ends_with('Z'));
+            assert!(answer.contains("[clipped]"));
+            assert!(!answer.contains('�'));
+        } else {
+            assert!(answer.is_empty());
+        }
+    }
+    let exact = "🦀".repeat(2_000);
+    assert_eq!(
+        dependency_excerpt(&format!("{exact}Z"), 16),
+        ("🦀\n[clipped]\nZ".into(), true)
+    );
+    assert_eq!(dependency_excerpt(&exact, 8_000), (exact, false));
+}
+
+#[tokio::test]
+async fn handoff_distinguishes_checked_sources_without_repeating_answers_or_private_checks() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let a = spec(root, "A", &[]);
+    let mut b = spec(root, "B", &[]);
+    let mut c = spec(root, "C", &[]);
+    let path = PathBuf::from("output.md");
+    fs::write(root.join(&path), "answer A").unwrap();
+    b.accept
+        .push(hsk_types::AcceptCheck::FileExists { path: path.clone() });
+    c.accept.push(hsk_types::AcceptCheck::MustMatch {
+        path: path.clone(),
+        pattern: "answer A|HIDDEN_PATTERN".into(),
+    });
+    let worker = Arc::new(Probe {
+        files: vec![path],
+        ..Default::default()
+    });
+    let task = spec(root, "D", &["A", "B", "C"]);
+    let summary = run_all(
+        config(root),
+        vec![a, b, c, task],
+        worker,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(summary.done, 4, "{:?}", summary.errors);
+    let prompt = fs::read_to_string(root.join("run/tasks/D/prompt.effective.txt")).unwrap();
+    let first = prompt.split_once("<<<end").unwrap().0;
+    assert_eq!(first.matches("answer A").count(), 1);
+    assert!(first.contains("File: output.md\n[same as answer]"));
+    assert!(prompt.contains("checks=unchecked clipped=false\nanswer A"));
+    assert!(prompt.contains("checks=basic clipped=false\nanswer B"));
+    assert!(prompt.contains("checks=pattern clipped=false\nanswer C"));
+    assert_eq!(prompt.matches(DEPENDENCY_GUIDANCE).count(), 1);
+    assert!(!prompt.contains("HIDDEN_PATTERN"));
+}
+
 #[tokio::test]
 async fn retry_success_releases_dependent_only_after_final_outcome() {
     let temp = tempfile::tempdir().unwrap();
@@ -598,8 +657,11 @@ async fn dependencies_include_jailed_files_in_written_order() {
     assert!(prompt.contains("actual upstream content B"));
     assert!(prompt.find("answer A").unwrap() < prompt.find("b.md").unwrap());
     assert!(prompt.find("b.md").unwrap() < prompt.find("a.md").unwrap());
-    assert!(prompt.contains(&"a".repeat(7999)));
-    assert!(!prompt.contains("€tail"));
+    assert!(prompt.contains(&"a".repeat(3900)));
+    assert!(prompt.contains("[clipped]"));
+    assert!(prompt.contains("€tail"));
+    assert!(!prompt.contains('�'));
+    assert!(prompt.contains("[additional files omitted]"));
     assert!(!prompt.contains("OUTSIDE SECRET"));
     assert!(!prompt.contains("MUST NOT INCLUDE FIFTH"));
     assert!(prompt.contains("unavailable"));
@@ -736,6 +798,9 @@ async fn inconclusive_allows_dependents_and_persists() {
     assert_eq!(summary.done, 2);
     assert_eq!(summary.inconclusive, 1);
     assert_eq!(summary.not_accepted, 0);
+    let prompt = fs::read_to_string(temp.path().join("run/tasks/b/prompt.effective.txt")).unwrap();
+    assert!(prompt.contains("checks=inconclusive clipped=false\nanswer a"));
+    assert!(!prompt.contains("prose only"));
     let result = result(temp.path(), "a");
     assert_eq!(result.accepted, None);
     assert!(

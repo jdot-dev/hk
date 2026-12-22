@@ -6,17 +6,22 @@ use hsk_types::{
 };
 use tokio_util::sync::CancellationToken;
 
-fn deterministic(check: &AcceptCheck, jail: &Jail) -> Result<(), String> {
+fn deterministic(
+    check: &AcceptCheck,
+    jail: &Jail,
+    prompt: &str,
+) -> Result<AcceptanceOutcome, String> {
+    use AcceptanceOutcome::{Inconclusive, Passed};
     let path = check.path().ok_or("check has no artifact")?;
     let (directory, size) = jail.kind_and_size(path).map_err(|e| e.to_string())?;
     if directory {
         return Err("expected a regular file".into());
     }
     match check {
-        AcceptCheck::FileExists { .. } => return Ok(()),
+        AcceptCheck::FileExists { .. } => return Ok(Passed),
         AcceptCheck::MinBytes { bytes, .. } => {
             return if size >= *bytes {
-                Ok(())
+                Ok(Passed)
             } else {
                 Err(format!(
                     "{} has {size} bytes; requires {bytes}",
@@ -33,6 +38,23 @@ fn deterministic(check: &AcceptCheck, jail: &Jail) -> Result<(), String> {
         return Err("artifact exceeds acceptance size limit (4 MiB)".into());
     }
     match check {
+        AcceptCheck::MarkdownSection { heading, .. }
+            if !hsk_types::has_markdown_section(&text, heading) =>
+        {
+            Err(format!(
+                "missing heading or first line with three words for {heading}"
+            ))
+        }
+        AcceptCheck::Review { .. } => {
+            let brief = hsk_types::ReviewBrief::from_prompt(prompt)?;
+            match brief.assess(&text)? {
+                hsk_types::ReviewVerdict::Unknown => Ok(Inconclusive),
+                _ => Ok(Passed),
+            }
+        }
+        AcceptCheck::Exact { expected, .. } if text.trim() != expected.trim() => {
+            Err("the answer differs from the private reference".into())
+        }
         AcceptCheck::NoPlaceholders { .. } if has_placeholders(&text) => Err(format!(
             "{} contains unreplaced placeholders or generic filler",
             path.display()
@@ -48,12 +70,12 @@ fn deterministic(check: &AcceptCheck, jail: &Jail) -> Result<(), String> {
                 .map_err(|_| "invalid or oversized regex")?;
             let expected = matches!(check, AcceptCheck::MustMatch { .. });
             if regex.is_match(&text) == expected {
-                Ok(())
+                Ok(Passed)
             } else {
                 Err(format!("{} failed {}", path.display(), check.kind()))
             }
         }
-        _ => Ok(()),
+        _ => Ok(Passed),
     }
 }
 fn clipped(text: &str) -> &str {
@@ -241,6 +263,7 @@ pub(crate) async fn evaluate(
     let mut usage = Usage::default();
     for check in &spec.accept {
         let mut replies = (None, None);
+        let mut insufficient = false;
         let verdict = match &jail {
             Err(error) => Err(vec![error.to_string()]),
             Ok(jail) => {
@@ -252,12 +275,17 @@ pub(crate) async fn evaluate(
                         answer = judge(spec, result, check, jail, token, &mut usage, &mut replies) => answer,
                     }
                 } else {
-                    deterministic(check, jail)
-                        .map(|()| Verdict {
+                    match deterministic(check, jail, &spec.prompt) {
+                        Ok(AcceptanceOutcome::Inconclusive) => {
+                            insufficient = true;
+                            Err(vec!["worker identified missing evidence".into()])
+                        }
+                        Ok(_) => Ok(Verdict {
                             pass: true,
                             reasons: vec![],
-                        })
-                        .map_err(|e| vec![e])
+                        }),
+                        Err(e) => Err(vec![e]),
+                    }
                 }
             }
         };
@@ -272,7 +300,7 @@ pub(crate) async fn evaluate(
                 v.reasons,
             ),
             Err(r) => (
-                if matches!(check, AcceptCheck::Judge { .. }) {
+                if insufficient || matches!(check, AcceptCheck::Judge { .. }) {
                     AcceptanceOutcome::Inconclusive
                 } else {
                     AcceptanceOutcome::Failed
@@ -309,7 +337,12 @@ pub(crate) async fn evaluate(
     };
     result.acceptance_note = (report.outcome == AcceptanceOutcome::Inconclusive).then(|| {
         format!(
-            "judge inconclusive: {}",
+            "{} inconclusive: {}",
+            if report.judged_by.is_some() {
+                "judge"
+            } else {
+                "review"
+            },
             report
                 .checks
                 .iter()
@@ -396,7 +429,11 @@ mod tests {
             (json!({"type":"no_placeholders","path":"escape"}), false),
         ] {
             let check: AcceptCheck = serde_json::from_value(check).unwrap();
-            assert_eq!(deterministic(&check, &jail).is_ok(), passes, "{check:?}");
+            assert_eq!(
+                deterministic(&check, &jail, "").is_ok(),
+                passes,
+                "{check:?}"
+            );
         }
         fs::write(
             root.path().join("large"),
@@ -408,7 +445,8 @@ mod tests {
                 &AcceptCheck::NoPlaceholders {
                     path: "large".into()
                 },
-                &jail
+                &jail,
+                ""
             )
             .is_err()
         );

@@ -39,7 +39,7 @@ async fn router() -> (MockHandle, MockHandle) {
             {"id": "paid-b", "pricing": {"input": 1}},
             {"id": "free-c", "pricing": {"input": 0}}
         ],
-        "default_answer": "## Goal\nA generated task",
+        "default_answer": "## Goal\nA generated task\n\n## Output file\nreport.md",
         "route_status": {"free-a": [503]}
     }))
     .unwrap();
@@ -134,7 +134,7 @@ async fn paid_fallback_behind_a_free_primary_needs_yes_paid_and_is_named_when_it
     assert!(served.status.success(), "{text}");
     assert_eq!(
         String::from_utf8_lossy(&served.stdout).trim(),
-        "## Goal\nA generated task"
+        "## Goal\nA generated task\n\n## Output file\nreport.md"
     );
     assert!(
         text.contains(

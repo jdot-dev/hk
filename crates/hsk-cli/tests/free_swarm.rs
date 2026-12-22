@@ -111,7 +111,10 @@ async fn respond(
                 json!({"id":CLOUD,"pricing":prices}),
                 json!({"id":SECOND,"pricing":prices}),
             ];
-            if matches!(case, "gateway" | "gateway-stall" | "gateway-unchecked") {
+            if matches!(
+                case,
+                "gateway" | "gateway-stall" | "gateway-unchecked" | "gateway-repair"
+            ) {
                 let used = ep.count();
                 return Json(json!({
                     "data":[rows[1]],
@@ -157,6 +160,10 @@ async fn respond(
                 assert!(req["max_tokens"].as_u64().is_some());
                 assert_eq!(req["usage"]["include"], true);
             }
+            if case == "throttle-repair" && matches!(i, 1 | 3) {
+                return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")], KEY)
+                    .into_response();
+            }
             if case == "throttle" && i == 1 {
                 return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "300")], KEY)
                     .into_response();
@@ -177,7 +184,33 @@ async fn respond(
             } else {
                 req["model"].as_str().unwrap()
             };
+            let brief = req["messages"].as_array().unwrap().iter().find_map(|m| {
+                serde_json::from_str::<hsk_types::ReviewBrief>(m["content"].as_str()?).ok()
+            });
             let answer = match case {
+                "integer" => "2".to_string(),
+                "empty-proof" => "12345678".to_string(),
+                "refuse-proof" => "No issues.".to_string(),
+                "throttle-repair" if i == 2 => "DO_NOT_REPLAY".to_string(),
+                "retry-proof" | "gateway-repair" if i == 1 => "DO_NOT_REPLAY".to_string(),
+                "wrong-reference" if i == 1 => "2".to_string(),
+                "wrong-reference" => "5".to_string(),
+                "cannot-decide" => json!({"verdict":"UNKNOWN","summary":"No attempt count","missing":"The limit value for this operation"}).to_string(),
+                _ if brief.as_ref().is_some_and(|b| !b.sources.is_empty()) => {
+                    let brief = brief.unwrap();
+                    let mut cites: Vec<_> = brief.sources.iter().map(|src| {
+                        let (n,line) = src.source.lines().enumerate().find(|(_,l)|!l.trim().is_empty()).unwrap();
+                        json!({"path":src.path,"line":n+1,"quote":line})
+                    }).collect();
+                    if case == "bad-cite" { cites[0]["line"] = json!(999); }
+                    if case == "incomplete" { cites.pop(); }
+                    let pad = if case == "long-review" { "Details. ".repeat(800) } else { String::new() };
+                    json!({"verdict":if matches!(case, "finding" | "long-review") {"FAIL"} else {"PASS"},
+                        "summary":format!("Checked the attempt limit. {pad}"),
+                        "actual":format!("At equality another call is possible. {pad}"),
+                        "expected":"Stop at the configured limit","verify":"Check used=3 and limit=3",
+                        "evidence":cites}).to_string()
+                }
                 "conflict" if i == 2 => "ANOTHER answer".to_string(),
                 "weak" => "WRONG answer".to_string(),
                 "unicode" => format!("{} answer", "Résumé 🍊\n\"".repeat(900)),
@@ -197,7 +230,10 @@ async fn respond(
         }
         _ => panic!("unexpected request {}", uri.path()),
     };
-    if matches!(case, "gateway" | "gateway-stall" | "gateway-unchecked") {
+    if matches!(
+        case,
+        "gateway" | "gateway-stall" | "gateway-unchecked" | "gateway-repair"
+    ) {
         return (
             [
                 ("x-hk-stage", "settled"),
@@ -340,7 +376,13 @@ async fn mixed_project_keeps_private_branches_local_and_outputs_isolated() {
     assert_eq!(run(root, RESUME, 0), result);
     assert_eq!((cpu.count(), cloud.count()), (4, 1));
     let report = run(root, REVIEW, 0);
-    assert_eq!(report["exceptions"][0]["id"], "file-reader");
+    assert!(
+        report["exceptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "file-reader" && e["check_scope"] == "unchecked")
+    );
     assert!(!report.to_string().contains("GOOD answer"));
     assert!(
         !fs::read_to_string(root.join("out/swarm.json"))
@@ -548,6 +590,29 @@ async fn busy_basalt_includes_queued_work_and_requests_before_generation() {
         assert_eq!(result["counts"]["queued"], 1);
         assert_eq!(local.count(), 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agreement_on_an_integer_is_not_an_independent_answer_check() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let ep = server("integer").await;
+    let mut tasks = [task(root, "one", false), task(root, "two", false)];
+    for t in &mut tasks {
+        t["metadata"]["hk.consensus"] = json!("answer");
+        t["prompt"] = json!("Give two plus three in digits");
+        t["accept"][0]["pattern"] = json!("^[0-9]+$");
+    }
+    scored_plan(root, &[ep.provider(false)], &tasks);
+    let status = run(root, RUN, 0);
+    assert_eq!(status["evaluation"][0]["passed"], 2);
+    assert_eq!(status["evaluation"][0]["rank_checks"], 0);
+    let summary = run(root, REVIEW, 0);
+    assert_eq!(summary["exception_count"], 2);
+    assert_eq!(summary["disagreements"], json!({}));
+    assert_eq!(summary["exceptions"][0]["check_scope"], "pattern");
+    assert_eq!(summary["exceptions"][0]["issue"], "pattern checks only");
+    assert_eq!(ep.count(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1003,6 +1068,7 @@ async fn gateway_init_keeps_private_files_on_explicit_local_routes() {
         "studio/model:free",
         "--requests",
         "2",
+        "--separate",
         "--file",
         "private",
         "--share-file",
@@ -1132,6 +1198,7 @@ async fn mixed_init_is_explicit_and_both_routes_work_with_the_generated_plan() {
         "swarm",
         "init",
         "plan",
+        "--separate",
         "--file",
         "internal.txt",
         "--router-model",
@@ -1529,4 +1596,399 @@ async fn a_missing_gateway_receipt_holds_the_whole_lane_until_explicit_retry() {
     assert_eq!(r["providers"][0]["unverified"], 1);
     assert!(r["reported_cloud_cost_usd"].is_null());
     assert_eq!(ep.count(), 3);
+}
+
+fn review_plan(root: &Path, ep: &Endpoint) {
+    fs::write(
+        root.join("retry.py"),
+        "def may_dispatch(used, limit):\n    return used <= limit",
+    )
+    .unwrap();
+    fs::write(root.join("rule.md"), "At most three attempts.").unwrap();
+    call(
+        root,
+        &[
+            "swarm",
+            "init",
+            "plan",
+            "--goal",
+            "Does may_dispatch enforce the limit?",
+            "--file",
+            "retry.py",
+            "--file",
+            "rule.md",
+        ],
+        0,
+    );
+    let mut pool = load(&root.join("plan/pool.json"));
+    pool["providers"][0]["base_url"] = json!(ep.url);
+    fs::write(root.join("plan/pool.json"), pool.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clipped_review_keeps_the_verdict_and_citations_buried_in_the_middle() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let ep = server("long-review").await;
+    review_plan(root, &ep);
+    let first = load(&root.join("plan/tasks.jsonl"));
+    let mut final_task = task(root, "decision", false);
+    final_task["depends_on"] = json!(["review-001"]);
+    plan(root, &[ep.provider(false)], &[first, final_task]);
+    let outcome = run(root, RUN, 0);
+    assert_eq!(outcome["counts"]["findings"], 1);
+    let calls = ep.calls();
+    assert_eq!(calls.len(), 2);
+    let body = calls[1]["messages"][1]["content"].as_str().unwrap();
+    let wire = body.lines().last().unwrap();
+    assert!(wire.len() <= 32_767);
+    let items: Vec<Value> = serde_json::from_str(wire).unwrap();
+    let source = &items[0];
+    assert_eq!(source["checks"], "evidence");
+    assert_eq!(source["verdict"], "FAIL");
+    assert_eq!(source["clipped"], true);
+    assert!(!source["answer"].as_str().unwrap().contains("rule.md"));
+    let detail = &source["review_excerpt"];
+    assert!(detail.to_string().len() <= 2048);
+    assert_eq!(
+        detail["evidence"][1],
+        json!({"path":"rule.md","line":1,"quote":"At most three attempts."})
+    );
+    assert_eq!(detail["verify"], "Check used=3 and limit=3");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_decision_keeps_both_snapshots_on_the_most_private_route() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("private"), "Local rule with a private value").unwrap();
+    fs::write(root.join("public"), "Implementation to compare").unwrap();
+    let args = [
+        "swarm",
+        "init",
+        "plan",
+        "--gateway-model",
+        "studio/model:free",
+        "--requests",
+        "3",
+        "--file",
+        "private",
+        "--share-file",
+        "public",
+        "--share-goal",
+        "Check both inputs",
+    ];
+    call(root, &args, 1);
+    call(root, &[&args[..], &["--with-basalt"]].concat(), 0);
+    let offline = run(
+        root,
+        &[
+            "swarm",
+            "run",
+            "plan",
+            "--check",
+            "--allow-cloud",
+            "--repair-once",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(offline["max_requests_first_pass"], 1);
+    assert_eq!(offline["max_repair_requests"], 1);
+    assert_eq!(offline["tasks"][0]["eligible"], json!(["basalt"]));
+    assert_eq!(offline["tasks"][0]["check_scope"], "evidence");
+    assert_eq!(offline["tasks"][0]["source_count"], 2);
+    assert!(!offline.to_string().contains("private value"));
+    let local = server("ok").await;
+    let gateway = server("gateway").await;
+    let mut pool = offline["pool"].clone();
+    pool["providers"][0]["base_url"] = json!(local.url);
+    pool["providers"][1]["base_url"] = json!(gateway.url);
+    fs::write(root.join("plan/pool.json"), pool.to_string()).unwrap();
+    fs::write(root.join("private"), "changed after init").unwrap();
+    let result = run(root, CLOUD_RUN, 0);
+    assert_eq!(result["tasks"][0]["verdict"], "PASS");
+    assert_eq!(result["tasks"][0]["accepted"], true);
+    assert_eq!(local.count(), 1);
+    assert_eq!(gateway.gets.load(Ordering::SeqCst) + gateway.count(), 0);
+    let sent = local.calls()[0].to_string();
+    for needle in [
+        "Check both inputs",
+        "private value",
+        "Implementation to compare",
+    ] {
+        assert!(sent.contains(needle));
+    }
+    assert!(!sent.contains("changed after init"));
+    assert_eq!(run(root, REVIEW, 0)["exception_count"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn malformed_missing_and_fabricated_citations_fail_closed_by_default() {
+    for case in ["empty-proof", "refuse-proof", "bad-cite", "incomplete"] {
+        let temp = tempdir().unwrap();
+        let ep = server(case).await;
+        review_plan(temp.path(), &ep);
+        let result = run(temp.path(), RUN, 1);
+        assert_eq!(result["counts"]["rejected"], 1, "{case}");
+        assert_eq!(result["tasks"][0]["accepted"], false);
+        assert!(result["tasks"][0]["verdict"].is_null());
+        assert_eq!(result["evaluation"][0]["rank_checks"], 0);
+        assert!(run(temp.path(), REVIEW, 0)["digest"].is_null());
+        assert_eq!(ep.count(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn findings_and_gaps_require_attention_and_never_trigger_rewrites() {
+    for (case, verdict, accepted, count) in [
+        ("finding", "FAIL", json!(true), "findings"),
+        ("cannot-decide", "UNKNOWN", Value::Null, "unknown"),
+    ] {
+        let temp = tempdir().unwrap();
+        let ep = server(case).await;
+        let root = temp.path();
+        review_plan(root, &ep);
+        let status = run(root, &[RUN, &["--repair-once"]].concat(), 0);
+        assert_eq!(status["counts"][count], 1);
+        assert_eq!(status["counts"]["review"], 1);
+        assert_eq!(
+            status["evaluation"][0]["inconclusive"],
+            u64::from(accepted.is_null())
+        );
+        assert_eq!(status["tasks"][0]["accepted"], accepted);
+        assert_eq!(status["tasks"][0]["verdict"], verdict);
+        assert!(
+            !status
+                .to_string()
+                .contains("limit value for this operation")
+        );
+        let review = run(root, REVIEW, 0);
+        assert_eq!(review["exceptions"][0]["verdict"], verdict);
+        assert_eq!(review["exceptions"][0]["check_scope"], "evidence");
+        let one = run(root, &[REVIEW, &["--task", "review-001"]].concat(), 0);
+        assert_eq!(one["verdict"], verdict);
+        assert_eq!(one["accepted"], accepted);
+        assert!(one.get("untrusted_brief").is_none());
+        fs::write(root.join("rule.md"), "Changed after init").unwrap();
+        let full = run(
+            root,
+            &[REVIEW, &["--task", "review-001", "--with-brief"]].concat(),
+            0,
+        );
+        let brief = &full["untrusted_brief"];
+        assert_eq!(brief["goal"], "Does may_dispatch enforce the limit?");
+        assert_eq!(brief["sources"][1]["source"], "At most three attempts.");
+        let digest = review["digest"].as_str().unwrap();
+        run(
+            root,
+            &[
+                "swarm",
+                "approve",
+                "out",
+                "--digest",
+                digest,
+                "--reviewer",
+                "parent",
+            ],
+            0,
+        );
+        let approved = run(root, REVIEW, 0);
+        assert_eq!(approved["exception_count"], 0);
+        assert_eq!(approved["counts"][count], 1);
+        assert_eq!(ep.count(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn correction_is_bounded_and_does_not_replay_the_rejected_text() {
+    for (case, exit) in [("retry-proof", 0), ("bad-cite", 1)] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let ep = server(case).await;
+        review_plan(root, &ep);
+        let status = run(root, &[RUN, &["--repair-once"]].concat(), exit);
+        assert_eq!(status["providers"][0]["calls"], 2);
+        assert_eq!(status["tasks"][0]["attempt"], 2);
+        let messages = ep.calls()[1]["messages"].clone();
+        assert!(
+            messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Correction requested")
+        );
+        assert!(!messages.to_string().contains("DO_NOT_REPLAY"));
+        for i in [1, 2] {
+            let path = root.join(format!(
+                "out/attempts/review-001/{i}/tasks/review-001/receipt.json"
+            ));
+            assert_eq!(load(&path)["accepted"], i == 2 && exit == 0);
+        }
+        assert_eq!(run(root, RESUME, exit)["tasks"][0]["attempt"], 2);
+        assert_eq!(ep.count(), 2);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exact_references_stay_out_of_both_requests_and_all_summary_views() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let ep = server("wrong-reference").await;
+    fs::write(root.join("private-key"), "  5\n").unwrap();
+    fs::hard_link(root.join("private-key"), root.join("other")).unwrap();
+    let init = [
+        "swarm",
+        "init",
+        "plan",
+        "--share-goal",
+        "Compute two plus three in digits",
+        "--expect-file",
+        "private-key",
+        "--router-model",
+        CLOUD,
+        "--requests",
+        "2",
+    ];
+    call(root, &[&init[..], &["--share-file", "other"]].concat(), 1);
+    assert!(!root.join("plan").exists());
+    call(root, &init, 0);
+    let mut pool = load(&root.join("plan/pool.json"));
+    pool["providers"] = json!([ep.provider(true)]);
+    fs::write(root.join("plan/pool.json"), pool.to_string()).unwrap();
+    fs::write(root.join("private-key"), "different").unwrap();
+    let result = run(root, &[CLOUD_RUN, &["--repair-once"]].concat(), 0);
+    assert_eq!(result["tasks"][0]["check_scope"], "exact");
+    assert_eq!(result["tasks"][0]["accepted"], true);
+    assert_eq!(result["providers"][0]["verified_zero"], 2);
+    assert_eq!(ep.count(), 2);
+    for req in ep.calls() {
+        let sent = req["messages"].to_string();
+        for needle in ["private-key", "5", "different"] {
+            assert!(!sent.contains(needle), "{sent}");
+        }
+    }
+    call(root, &[REVIEW, &["--with-brief"]].concat(), 2);
+    let full = run(
+        root,
+        &[REVIEW, &["--task", "review-001", "--with-brief"]].concat(),
+        0,
+    );
+    assert_eq!(
+        full["untrusted_brief"],
+        json!({"goal": "Compute two plus three in digits", "sources":[]})
+    );
+    assert!(!full.to_string().contains("private-key"));
+    assert!(!full.to_string().contains("expected"));
+    for view in [result, run(root, REVIEW, 0), run(root, STATUS, 0)] {
+        assert!(!view.to_string().contains("private-key"));
+        assert!(!view.to_string().contains("Compute two plus three"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_corrections_use_new_tickets_and_cannot_borrow_more_allowance() {
+    for (allowance, exit) in [("1", 2), ("2", 0)] {
+        let temp = tempdir().unwrap();
+        let root = temp.path();
+        let ep = server("gateway-repair").await;
+        let port = reqwest::Url::parse(&ep.url)
+            .unwrap()
+            .port()
+            .unwrap()
+            .to_string();
+        call(
+            root,
+            &[
+                "swarm",
+                "init",
+                "plan",
+                "--gateway-model",
+                "studio/model:free",
+                "--gateway-port",
+                &port,
+                "--requests",
+                allowance,
+            ],
+            0,
+        );
+        let execute = |args: &[&str]| {
+            let res = cmd(root, args).env("RR_CLIENT_KEY", KEY).output().unwrap();
+            serde_json::from_str::<Value>(&output(res, exit)).unwrap()
+        };
+        let result = execute(&[CLOUD_RUN, &["--repair-once"]].concat());
+        let count = allowance.parse::<usize>().unwrap();
+        assert_eq!(result["providers"][0]["verified_zero"], count);
+        assert_eq!(result["providers"][0]["remaining"], 0);
+        assert_eq!(result["tasks"][0]["attempt"], count);
+        assert!(
+            result["tasks"][0]["gateway_ticket"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("-{count}"))
+        );
+        if exit == 2 {
+            assert_eq!(result["tasks"][0]["state"], "queued");
+            assert_eq!(execute(RESUME)["counts"]["done"], 0);
+        } else {
+            assert_eq!(result["tasks"][0]["verdict"], "PASS");
+        }
+        assert_eq!(ep.count(), count);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limits_keep_the_correction_and_its_authorizing_evidence() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let ep = server("throttle-repair").await;
+    review_plan(root, &ep);
+    let initial = run(root, &[RUN, &["--repair-once"]].concat(), 2);
+    assert_eq!(initial["tasks"][0]["state"], "queued");
+    let final_state = run(root, &[RESUME, &["--wait"]].concat(), 0);
+    assert_eq!(final_state["counts"]["corrections"], 1);
+    assert_eq!(final_state["tasks"][0]["attempt"], 4);
+    assert_eq!(final_state["tasks"][0]["verdict"], "PASS");
+    assert_eq!(ep.count(), 4);
+    for (i, req) in ep.calls().iter().enumerate() {
+        assert_eq!(
+            req["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Correction requested"),
+            i >= 2
+        );
+    }
+    assert!(run(root, REVIEW, 0)["digest"].is_string());
+    let rejected = final_state["tasks"][0]["correction_for"].as_str().unwrap();
+    assert!(rejected.contains("/2/"));
+    fs::write(root.join("out").join(rejected), "{}").unwrap();
+    call(root, REVIEW, 1);
+    call(root, RESUME, 1);
+    assert_eq!(ep.count(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_plan_cannot_gain_or_lose_authority_for_corrections() {
+    for enabled in [false, true] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let ep = server("ok").await;
+        review_plan(root, &ep);
+        let mut args = RUN.to_vec();
+        if enabled {
+            args.push("--repair-once");
+        }
+        run(root, &args, 0);
+        let path = root.join("out/swarm.json");
+        let mut manifest = load(&path);
+        if !enabled {
+            assert!(manifest.get("repair_once").is_none());
+        }
+        manifest["repair_once"] = json!(!enabled);
+        fs::write(path, manifest.to_string()).unwrap();
+        for cmd in [REVIEW, STATUS, RESUME] {
+            call(root, cmd, 1);
+        }
+        assert_eq!(ep.count(), 1);
+    }
 }

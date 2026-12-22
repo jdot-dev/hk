@@ -15,7 +15,7 @@
 //! | `leaf.nudge_wall_pct`    | `1`..=`100`     | `60`    |
 //! | `leaf.force_final_write` | `on` / `off`    | `on`    |
 
-use hsk_types::{AcceptCheck, TaskSpec};
+use hsk_types::TaskSpec;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -184,13 +184,8 @@ pub fn expected_outputs(spec: &TaskSpec) -> Vec<PathBuf> {
     let result_file = spec.result_file.as_deref().map(normalize);
     let mut paths: Vec<PathBuf> = vec![];
     for check in &spec.accept {
-        let path = match check {
-            AcceptCheck::FileExists { path }
-            | AcceptCheck::MinBytes { path, .. }
-            | AcceptCheck::MustMatch { path, .. }
-            | AcceptCheck::MustNotMatch { path, .. }
-            | AcceptCheck::NoPlaceholders { path } => normalize(path),
-            _ => continue,
+        let Some(path) = check.path().map(normalize) else {
+            continue;
         };
         if Some(&path) != result_file.as_ref() && !paths.contains(&path) {
             paths.push(path);

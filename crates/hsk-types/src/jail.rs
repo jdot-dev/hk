@@ -91,8 +91,8 @@ impl Jail {
         Ok(relative)
     }
 
-    /// Read a regular file up to the byte limit, reporting truncation.
-    pub fn read(&self, path: &Path, max: usize) -> Result<(String, bool), JailError> {
+    /// Open a regular file for bounded reads at arbitrary offsets through one jailed handle.
+    pub fn open_reader(&self, path: &Path) -> Result<std::fs::File, JailError> {
         let relative = self.resolve(path)?;
         if !self.dir.metadata(&relative)?.is_file() {
             return Err(JailError::NotFile);
@@ -101,6 +101,12 @@ impl Jail {
         if !file.metadata()?.is_file() {
             return Err(JailError::NotFile);
         }
+        Ok(file.into_std())
+    }
+
+    /// Read a regular file up to the byte limit, reporting truncation.
+    pub fn read(&self, path: &Path, max: usize) -> Result<(String, bool), JailError> {
+        let file = self.open_reader(path)?;
         let mut bytes = Vec::new();
         file.take(max.saturating_add(1) as u64)
             .read_to_end(&mut bytes)?;

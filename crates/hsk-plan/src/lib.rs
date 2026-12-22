@@ -13,6 +13,9 @@ use hsk_types::{AcceptCheck, Limits, ModelRoute, Policy, TaskSpec, ToolName};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+mod requirements;
+pub use requirements::{prompt_acceptance, required_sections};
+
 /// Embedded policy for generating a single worker prompt.
 pub const DEFAULT_PROMPTGEN: &str = include_str!("../templates/promptgen.system.md");
 /// Embedded policy for generating a task graph.
@@ -386,7 +389,7 @@ pub async fn generate_prompt_routed(
         templates.read("promptgen.system.md", DEFAULT_PROMPTGEN)?,
     )?;
     let mut record = RouteRecord::new(model, fallback_models);
-    let prompt = reply_routed(client, &req, fallback_models, deadline, &mut record)
+    let mut prompt = reply_routed(client, &req, fallback_models, deadline, &mut record)
         .await?
         .0;
     let mut seen = BTreeSet::new();
@@ -396,13 +399,28 @@ pub async fn generate_prompt_routed(
         .filter(|s| seen.insert(s.docid.clone()))
         .map(|s| s.docid.clone())
         .collect();
-    validate_prompt(&prompt).map_err(|reason| PlanError::Invalid {
-        reasons: vec![reason],
-    })?;
     let output_file = output_file(&prompt);
+    if output_file.as_ref().is_none_or(|p| {
+        p.is_absolute() || p.components().any(|c| c == std::path::Component::ParentDir)
+    }) {
+        return Err(PlanError::Invalid {
+            reasons: vec![
+                "Generated prompt must name a relative deliverable under Output file".into(),
+            ],
+        });
+    }
+    validate_prompt(&prompt)
+        .and_then(|_| {
+            requirements::check_inputs(&goal_inputs(intent, &ctx.workdir), [prompt.as_str()])
+        })
+        .and_then(|_| requirements::prepare_answer(&mut prompt, output_file.as_deref(), intent))
+        .and_then(|_| validate_prompt(&prompt))
+        .map_err(|reason| PlanError::Invalid {
+            reasons: vec![reason],
+        })?;
     Ok((
         GeneratedPrompt {
-            accept: default_acceptance(output_file.as_deref()),
+            accept: prompt_acceptance(&prompt, output_file.as_deref()),
             output_file,
             prompt,
             snippet_docids,
@@ -411,7 +429,12 @@ pub async fn generate_prompt_routed(
     ))
 }
 
-fn parse_draft(text: &str, limits: PlanLimits) -> Result<DagDraft, Vec<String>> {
+fn parse_draft(
+    text: &str,
+    limits: PlanLimits,
+    goal: &str,
+    inputs: &[PathBuf],
+) -> Result<DagDraft, Vec<String>> {
     for (start, _) in text.match_indices('{') {
         let Some(Ok(value)) = serde_json::Deserializer::from_str(&text[start..])
             .into_iter::<serde_json::Value>()
@@ -422,9 +445,24 @@ fn parse_draft(text: &str, limits: PlanLimits) -> Result<DagDraft, Vec<String>> 
         if !value.get("nodes").is_some_and(|v| v.is_array()) {
             continue;
         }
-        let draft: DagDraft = serde_json::from_value(value)
+        let mut draft: DagDraft = serde_json::from_value(value)
             .map_err(|e| vec![format!("invalid DAG JSON/schema: {e}")])?;
         validate(&draft, limits)?;
+        let errors: Vec<_> = [
+            requirements::check_inputs(inputs, draft.nodes.iter().map(|n| n.prompt.as_str())),
+            requirements::prepare_plan(&mut draft, goal).and_then(|_| {
+                draft
+                    .nodes
+                    .iter()
+                    .try_for_each(|n| validate_prompt(&n.prompt))
+            }),
+        ]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+        if !errors.is_empty() {
+            return Err(errors);
+        }
         return Ok(draft);
     }
     Err(vec![
@@ -613,6 +651,7 @@ pub async fn plan_dag_routed(
     req.messages.push(Message::User {
         content: format!("Plan limits: max_nodes = {}", limits.max_nodes),
     });
+    let inputs = goal_inputs(goal, &ctx.workdir);
     let mut fallbacks = fallback_models;
     for attempt in 0..2 {
         let (text, result) =
@@ -624,7 +663,7 @@ pub async fn plan_dag_routed(
                         fallbacks = next.map_or(&[], |i| &fallbacks[i + 1..]);
                         req.model = route;
                     }
-                    let result = parse_draft(&text, limits);
+                    let result = parse_draft(&text, limits, goal, &inputs);
                     (text, result)
                 }
                 Err(PlanError::Invalid { reasons }) => (String::new(), Err(reasons)),
@@ -673,7 +712,7 @@ pub fn to_specs(draft: &DagDraft, defaults: &SpecDefaults) -> Result<Vec<TaskSpe
                 .output_file
                 .clone()
                 .or_else(|| output_file(&node.prompt));
-            let mut accept = default_acceptance(output.as_deref());
+            let mut accept = prompt_acceptance(&node.prompt, output.as_deref());
             if let Some(route) = &defaults.judge_route
                 && !draft.nodes.iter().any(|n| n.depends_on.contains(&node.id))
             {
@@ -738,6 +777,7 @@ pub fn to_specs(draft: &DagDraft, defaults: &SpecDefaults) -> Result<Vec<TaskSpe
 }
 
 fn validate_prompt(prompt: &str) -> Result<(), String> {
+    requirements::validate_sections(prompt)?;
     if prompt.contains("<<<hsk-dep")
         || prompt.contains("<<<end token=")
         || prompt

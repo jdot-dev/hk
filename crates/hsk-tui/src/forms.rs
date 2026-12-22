@@ -223,11 +223,11 @@ fn textbox(frame: &mut Frame<'_>, area: Rect, app: &App, map: &mut Map, field: F
     let editing = focused && app.editing;
     let value = c.value(field);
     let (title, placeholder) = match field {
-        Field::Intent => ("Task intent", "What should the swarm do?"),
+        Field::Intent => ("Task intent / decision", "What should the swarm do?"),
         Field::Workdir => ("Working directory", "Path to the project"),
         Field::Query => ("Search notes", "Search for evidence"),
         Field::Collection => ("Collection", "Default collection"),
-        _ => ("Prompt", "Write a prompt or generate one from the task."),
+        _ => ("Prompt", "State the decision and name the evidence."),
     };
     let at = if editing { c.position() } else { 0 };
     let view = TextView::new(value, at, field, inner.width, inner.height, t.ascii);
@@ -266,6 +266,20 @@ fn textbox(frame: &mut Frame<'_>, area: Rect, app: &App, map: &mut Map, field: F
                 t.dim().add_modifier(Modifier::ITALIC),
             ),
         );
+        if field == Field::Intent {
+            w::line(
+                frame,
+                inner,
+                1,
+                Line::styled("Name the evidence. Write report.md", t.dim()),
+            );
+            w::line(
+                frame,
+                inner,
+                2,
+                Line::styled("Required sections: Evidence, Risks", t.dim()),
+            );
+        }
     } else {
         let selection = if editing { c.selection() } else { 0..0 };
         for (i, r) in view
@@ -606,6 +620,22 @@ fn prompt(frame: &mut Frame<'_>, area: Rect, app: &App, map: &mut Map) {
             0,
             Line::styled(t.fit(label, area.width as usize), t.dim()),
         );
+    }
+    let text = c.value(Field::Prompt);
+    let sections = hsk_plan::required_sections(text);
+    let hint = if sections.is_empty() {
+        "Markdown example  Required sections: Risks, Fixes".into()
+    } else {
+        format!("Required sections: {}", sections.join(", "))
+    };
+    w::line(
+        frame,
+        area,
+        1,
+        Line::styled(t.fit(&hint, area.width.into()), t.accent()),
+    );
+    if let Some(offset) = crate::input::sections_at(text) {
+        map.add(row(area, 1), Action::Caret(Field::Prompt, offset));
     }
     textbox(frame, area, app, map, Field::Prompt);
 }

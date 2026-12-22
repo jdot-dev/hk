@@ -1197,6 +1197,106 @@ fn fleet_detail(frame: &mut Frame<'_>, area: Rect, app: &App) {
     }
     crate::jump::detail_line(frame, area, app, item);
 }
+
+/// Read only the selected worker's public decision. Private judge criteria, attachments and
+/// route configuration are never inputs to this display.
+fn decision(text: &str) -> Option<&str> {
+    let mut lines = text.lines().map(str::trim).filter(|s| !s.is_empty());
+    while let Some(line) = lines.next() {
+        let line = line.trim_start_matches('#').trim_start();
+        let (label, value) = line.split_once(':').unwrap_or((line, ""));
+        if label.eq_ignore_ascii_case("decision") || label.eq_ignore_ascii_case("goal") {
+            return if value.trim().is_empty() {
+                lines.next().filter(|s| !s.starts_with('#'))
+            } else {
+                Some(value.trim())
+            };
+        }
+    }
+    None
+}
+
+/// Show exactly which structural checks the editable worker text will request. The
+/// supervisor evaluates them only after the run. The prompt below remains scrollable.
+fn worker_preview(frame: &mut Frame<'_>, mut area: Rect, text: &str, app: &App, map: &mut Map) {
+    let c = &app.compose;
+    let t = &app.theme;
+    let node = c.draft.as_ref().and_then(|d| d.nodes.get(c.node));
+    let field = if node.is_some() || !c.generated.trim().is_empty() {
+        Field::Prompt
+    } else {
+        Field::Intent
+    };
+    let path = node
+        .and_then(|n| n.output_file.clone())
+        .or_else(|| hsk_plan::output_file(text));
+    let checks = hsk_plan::prompt_acceptance(text, path.as_deref());
+    let sections = hsk_plan::required_sections(text);
+    let verified = checks
+        .iter()
+        .any(|check| matches!(check, hsk_types::AcceptCheck::MarkdownSection { .. }));
+    let terminal = !c
+        .draft
+        .iter()
+        .flat_map(|d| &d.nodes)
+        .any(|n| node.is_some_and(|current| n.depends_on.contains(&current.id)));
+    let mut row = |label: &str, value: &str, edit: Option<usize>| {
+        if area.height <= 1 {
+            return;
+        }
+        w::line(
+            frame,
+            area,
+            0,
+            Line::from(vec![
+                Span::styled(
+                    format!("{label:<10}"),
+                    if edit.is_some() { t.accent() } else { t.dim() },
+                ),
+                Span::styled(t.fit(value, area.width.saturating_sub(10).into()), t.text()),
+            ]),
+        );
+        if let Some(offset) = edit {
+            map.add(crate::controls::row(area, 0), Action::Caret(field, offset));
+        }
+        area.y += 1;
+        area.height -= 1;
+    };
+    if let Some(goal) = decision(text) {
+        row(
+            "Decision",
+            &hsk_sources::cron::safe_error(goal),
+            text.find(goal),
+        );
+    }
+    if !sections.is_empty() {
+        row(
+            "Sections",
+            &sections.join(", "),
+            crate::input::sections_at(text),
+        );
+    }
+    let content = if verified {
+        "File + headings + section text"
+    } else if !sections.is_empty() {
+        "Sections need Markdown output"
+    } else if checks.is_empty() {
+        "No file checks"
+    } else {
+        "File size + placeholders"
+    };
+    row("Checks", content, None);
+    let review = if !terminal || app.config.judge_route.is_empty() {
+        "No fact review"
+    } else if path.is_none() {
+        "Judge needs an output file"
+    } else {
+        "Model judge requested"
+    };
+    row("Facts", review, None);
+    preview_text(frame, area, text, app, map);
+}
+
 pub(crate) fn preview(frame: &mut Frame<'_>, preview: Rect, app: &App, map: &mut Map) {
     let t = &app.theme;
     let c = &app.compose;
@@ -1306,11 +1406,31 @@ pub(crate) fn preview(frame: &mut Frame<'_>, preview: Rect, app: &App, map: &mut
             y,
             Line::styled(t.fit(&summary, preview.width as usize), t.dim()),
         );
-        y += 2;
+        y += 1;
+        if preview.height < 13
+            && let Some(n) = d.nodes.get(c.node)
+        {
+            w::rule(frame, preview, y, &format!("{} / prompt", n.id), t);
+            y += 1;
+            worker_preview(
+                frame,
+                Rect::new(
+                    preview.x,
+                    preview.y + y,
+                    preview.width,
+                    preview.height.saturating_sub(y),
+                ),
+                &n.prompt,
+                app,
+                map,
+            );
+            return;
+        }
+        y += 1;
         let height = layout
             .height
             .saturating_add(u16::from(layout.width > preview.width))
-            .min(preview.height.saturating_sub(y + 6));
+            .min(preview.height.saturating_sub(y + 9));
         let graph_area = Rect::new(preview.x, preview.y + y, preview.width, height);
         graph::draw(
             frame,
@@ -1392,8 +1512,8 @@ pub(crate) fn preview(frame: &mut Frame<'_>, preview: Rect, app: &App, map: &mut
                     w::pill(label, style),
                 ]),
             );
-            y += 2;
-            preview_text(
+            y += 1;
+            worker_preview(
                 frame,
                 Rect::new(
                     preview.x,
@@ -1407,11 +1527,7 @@ pub(crate) fn preview(frame: &mut Frame<'_>, preview: Rect, app: &App, map: &mut
             );
         }
     } else {
-        let text = if c.generated.trim().is_empty() {
-            &c.intent
-        } else {
-            &c.generated
-        };
+        let text = c.single_prompt();
         let mut a = Rect::new(
             preview.x,
             preview.y + y,
@@ -1451,7 +1567,7 @@ pub(crate) fn preview(frame: &mut Frame<'_>, preview: Rect, app: &App, map: &mut
                 );
             }
         } else {
-            preview_text(frame, a, text, app, map);
+            worker_preview(frame, a, text, app, map);
         }
     }
 }
