@@ -1,0 +1,31 @@
+[package]
+name = "hsk-tui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[dependencies]
+tempfile = "3"
+hsk-types = { path = "../hsk-types" }
+hsk-sources = { path = "../hsk-sources" }
+hsk-plan = { path = "../hsk-plan" }
+hsk-llm = { path = "../hsk-llm" }
+hsk-super = { path = "../hsk-super" }
+unicode-width = "0.2"
+unicode-segmentation = "1"
+hsk-hermes = { path = "../hsk-hermes" }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "layout-cache", "underline-color"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "0.8"
+toml_edit = "0.22"
+thiserror = "2"
+nix = { version = "0.30", features = ["signal", "process"] }
+
+[dev-dependencies]
+hsk-mock = { path = "../hsk-mock" }

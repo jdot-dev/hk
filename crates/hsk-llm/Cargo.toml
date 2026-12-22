@@ -1,0 +1,20 @@
+[package]
+name = "hsk-llm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+tokio = { version = "1", features = ["time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2"
+futures-util = "0.3"
+async-stream = "0.3"
+httpdate = "1"
+
+[dev-dependencies]
+hsk-mock = { path = "../hsk-mock" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "process"] }

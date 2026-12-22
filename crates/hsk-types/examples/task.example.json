@@ -1,0 +1,32 @@
+{
+  "id": "example-task_1",
+  "prompt": "List the files in the working directory and summarize what you find.",
+  "workdir": "/replace/with/private/workdir",
+  "tools": ["read_file", "list_dir", "search"],
+  "policy": {
+    "name": "file-summary-v1",
+    "system_prompt": "Inspect only the task working directory and provide a concise summary.",
+    "temperature": 0.25,
+    "max_output_tokens": 1024,
+    "tool_descriptions": {
+      "read_file": "Read a text file within the working directory.",
+      "list_dir": "List entries within the working directory.",
+      "search": "Search text files within the working directory."
+    }
+  },
+  "route": {
+    "base_url": "http://127.0.0.1:8080/v1",
+    "model": "example-model",
+    "api_key_env": "HSK_EXAMPLE_API_KEY"
+  },
+  "limits": {
+    "max_turns": 12,
+    "token_budget": 8192,
+    "wall_clock_secs": 300,
+    "max_tool_output_bytes": 65536
+  },
+  "metadata": {
+    "purpose": "example",
+    "owner": "demo"
+  }
+}

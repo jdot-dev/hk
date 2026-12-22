@@ -1,0 +1,23 @@
+[package]
+name = "hsk-super"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[dependencies]
+hsk-llm = { path = "../hsk-llm" }
+regex = "1"
+hsk-types = { path = "../hsk-types" }
+async-trait = "0.1"
+futures-util = "0.3"
+nix = { version = "0.30", features = ["signal", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+
+[dev-dependencies]
+hsk-mock = { path = "../hsk-mock" }
+tempfile = "3"

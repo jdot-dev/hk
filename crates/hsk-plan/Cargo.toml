@@ -1,0 +1,21 @@
+[package]
+name = "hsk-plan"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[dependencies]
+regex = "1"
+hsk-types = { path = "../hsk-types" }
+hsk-llm = { path = "../hsk-llm" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2"
+
+[dev-dependencies]
+hsk-mock = { path = "../hsk-mock" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync"] }
+tempfile = "3"
+axum = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

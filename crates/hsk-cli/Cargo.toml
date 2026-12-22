@@ -1,0 +1,40 @@
+[package]
+name = "hsk-cli"
+default-run = "hk"
+description = "Supervise agent workers, inspect runs, and track model usage in the terminal"
+repository = "https://github.com/jdot-dev/hk"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[[bin]]
+name = "hsk"
+path = "src/main.rs"
+
+[[bin]]
+name = "hk"
+path = "src/bin/hk.rs"
+
+[dependencies]
+hsk-sources = { path = "../hsk-sources" }
+hsk-tui = { path = "../hsk-tui" }
+hsk-types = { path = "../hsk-types" }
+hsk-llm = { path = "../hsk-llm" }
+hsk-mock = { path = "../hsk-mock" }
+hsk-leaf = { path = "../hsk-leaf" }
+hsk-super = { path = "../hsk-super" }
+hsk-hermes = { path = "../hsk-hermes" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "process", "io-util", "time"] }
+tokio-util = "0.7"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+nix = { version = "0.30", features = ["resource", "feature", "signal", "fs"] }
+
+[dev-dependencies]
+axum = "0.8"
+toml = "0.8"

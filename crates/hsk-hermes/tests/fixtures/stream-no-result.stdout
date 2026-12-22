@@ -1,0 +1,5 @@
+synthetic leading noise
+{"type":"system","model":"synthetic-router","session_id":"unfinished"}
+{"type":"text","text":"incomplete"}
+{"type":"tool_use","name":"list_dir"}
+synthetic trailing noise

@@ -1,0 +1,57 @@
+_config_version: 54
+api_key: SYNTHETIC_TOP_CREDENTIAL
+model:
+  default: synthetic-primary
+  provider: custom:OmniRoute
+  base_url: http://synthetic.invalid/v1
+  api_mode: chat
+  context_length: 65536
+  api_key: SYNTHETIC_MODEL_CREDENTIAL
+  key: SYNTHETIC_KEY_CREDENTIAL
+  token: SYNTHETIC_TOKEN_CREDENTIAL
+  secret: SYNTHETIC_SECRET_CREDENTIAL
+  password: SYNTHETIC_PASSWORD_CREDENTIAL
+fallback_providers:
+  - provider: synthetic-fallback
+    model: synthetic-small
+    base_url: http://fallback.invalid/v1
+    api_key_env: SYNTHETIC_ENV_REFERENCE
+    context_length: 32768
+    api_key: SYNTHETIC_FALLBACK_CREDENTIAL
+toolsets: [files, search]
+agent:
+  max_turns: 12
+  run_budget_seconds: 120
+  reasoning_effort: low
+  disabled_toolsets: [shell]
+  api_key: SYNTHETIC_AGENT_CREDENTIAL
+compression:
+  enabled: true
+  threshold: 0.8
+  threshold_tokens: null
+memory:
+  provider: synthetic-memory
+  memory_enabled: false
+delegation:
+  model: synthetic-child
+  provider: custom:omniroute
+  max_concurrent_children: 10
+  max_spawn_depth: 1
+  oneshot_max_children: 2
+  child_timeout_seconds: null
+  routes:
+    quick:
+      model: synthetic-fast
+      provider: synthetic-provider
+      base_url: http://child.invalid/v1
+      reasoning_effort: low
+      description: Synthetic route
+      api_key: SYNTHETIC_ROUTE_CREDENTIAL
+kanban:
+  dispatch_in_gateway: true
+  max_in_progress: 8
+  max_in_progress_per_profile: 2
+  failure_limit: 3
+max_live_sessions: 4
+unknown_section:
+  api_key: SYNTHETIC_UNKNOWN_CREDENTIAL

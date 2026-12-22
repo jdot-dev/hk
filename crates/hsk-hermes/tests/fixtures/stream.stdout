@@ -1,0 +1,10 @@
+[composer-modes] synthetic startup warning
+{"type":"system","timestamp":1730000000000,"subtype":"init","model":"synthetic-router","session_id":"session-init","future_field":true}
+{"type":"text","timestamp":1730000000001,"text":"partial response"}
+credential-sharing synthetic warning
+{"type":"tool_use","timestamp":1730000000002,"name":"read_file","tool_call_id":"call-1","input":{"path":"synthetic.txt","options":[1,true,null]}}
+{"type":"tool_result","timestamp":1730000000003,"name":"read_file","tool_call_id":"call-1","output":"synthetic contents","duration_ms":0.5,"is_error":false}
+{"type":"future_event","timestamp":1730000000004,"payload":{"preserved":true}}
+{"type":"result","timestamp":1730000000005,"session_id":"session-old","exit_code":75,"text":"old result","tokens":{"input":1,"output":2,"total":3,"cache_read":0,"cache_write":0},"duration_ms":5,"error":"old failure"}
+{"type":"result","timestamp":1730000000006,"session_id":"session-final","exit_code":0,"text":"final response","tokens":{"input":10,"output":20,"total":30,"cache_read":4,"cache_write":5},"duration_ms":6,"error":null}
+synthetic trailing warning

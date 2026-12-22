@@ -1,0 +1,34 @@
+[composer-modes] synthetic warning with brackets
+synthetic credential warning
+[
+  {
+    "id": "card-synthetic",
+    "title": "Synthetic card",
+    "body": "Synthetic body",
+    "assignee": "synthetic-profile",
+    "status": "ready",
+    "priority": 2,
+    "tenant": null,
+    "workspace_kind": "directory",
+    "workspace_path": "/synthetic/workspace",
+    "branch_name": null,
+    "project_id": null,
+    "created_by": "synthetic-user",
+    "created_at": 1730000000,
+    "started_at": null,
+    "completed_at": null,
+    "result": null,
+    "skills": [],
+    "max_runtime_seconds": null,
+    "max_retries": null,
+    "model_override": null,
+    "provider_override": null,
+    "session_id": null,
+    "workflow_template_id": null,
+    "current_step_key": null,
+    "completion_contract": null,
+    "last_failure_error": null,
+    "future_field": "ignored"
+  },
+  {"id": "future-card", "status": "future_status"}
+]

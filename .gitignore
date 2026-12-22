@@ -1,0 +1,12 @@
+/target/
+/.worktrees/
+.env
+.env.*
+*.key
+*.pem
+/runs/
+/reports/
+/.hsk/
+/.hk/
+*.jsonl
+!**/tests/**/*.jsonl

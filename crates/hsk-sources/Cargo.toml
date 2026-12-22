@@ -1,0 +1,25 @@
+[package]
+name = "hsk-sources"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[dependencies]
+hsk-llm = { path = "../hsk-llm" }
+tokio = { version = "1", features = ["time"] }
+hsk-types = { path = "../hsk-types" }
+hsk-hermes = { path = "../hsk-hermes" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2"
+toml = "0.8"
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+nix = { version = "0.30", features = ["signal", "fs"] }
+
+[dev-dependencies]
+hsk-mock = { path = "../hsk-mock" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tempfile = "3"
