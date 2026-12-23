@@ -1,4 +1,5 @@
 //! Opt-in Free Swarm project commands. No daemon, profile changes or implicit reviewer calls.
+mod access;
 mod admission;
 mod brief;
 mod gateway;
@@ -9,6 +10,7 @@ mod review;
 mod scheduler;
 mod store;
 
+pub(crate) use access::Access;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use hsk_sources::Environment;
@@ -118,7 +120,7 @@ pub(crate) enum Action {
         #[arg(long,default_value="neon",value_parser=["ember","tide","paper","neon"])]
         theme: String,
     },
-    /// Verify receipts and emit compact JSON for the parent Hermes session.
+    /// Verify receipts and emit compact JSON for the calling agent or script.
     Review {
         dir: PathBuf,
         /// Inspect one verified worker answer as untrusted JSON.
@@ -196,7 +198,11 @@ impl Action {
                     repair_once,
                 )?;
                 if check {
-                    return preview(&plan, json, probe, env, cancel).await;
+                    let (code, report) = preview(&plan, json, probe, env, cancel).await?;
+                    if let Some(report) = report {
+                        println!("{report}");
+                    }
+                    return Ok(code);
                 }
                 let dir = out.context("choose a new project with --out DIR")?;
                 let project = Project::create(&dir, plan)?;
@@ -259,13 +265,16 @@ impl Action {
                 with_brief,
                 offset,
                 limit,
-            } => review::collect(
-                &dir,
-                task.as_deref(),
-                with_brief,
-                offset,
-                usize::from(limit),
-            )?,
+            } => {
+                let report = review::collect(
+                    &Project::open(&dir, false)?,
+                    task.as_deref(),
+                    with_brief,
+                    offset,
+                    usize::from(limit),
+                )?;
+                println!("{report}");
+            }
             Self::Approve {
                 dir,
                 digest,
@@ -283,7 +292,7 @@ async fn preview(
     probe: bool,
     env: &Environment,
     cancel: CancellationToken,
-) -> Result<u8> {
+) -> Result<(u8, Option<serde_json::Value>)> {
     use policy::Kind;
     let private = plan.private();
     let candidates: Vec<_> = plan
@@ -333,7 +342,7 @@ async fn preview(
             ("unchecked", vec![], None)
         } else {
             match tokio::select! {
-                _=cancel.cancelled()=>return Ok(130),
+                _=cancel.cancelled()=>return Ok((130, None)),
                 x=p.inspect(env,None)=>x
             } {
                 Ok(info) => {
@@ -428,13 +437,12 @@ async fn preview(
             "ready":probe.then_some(available),"prompt_bytes":bytes,"dependencies":t.depends_on,"include_evidence":context,
             "check_scope":scope,"source_count":sources,"repair_once":repair,"max_requests":scheduler::turns(t)}));
     }
+    let code = if blocked == 0 { 0 } else { 2 };
     if json {
-        println!(
-            "{}",
-            json!({"offline":!probe,"spend_limit_usd":0,"cloud_enabled":plan.cloud,
+        let report = json!({"offline":!probe,"spend_limit_usd":0,"cloud_enabled":plan.cloud,
             "repair_once":plan.repair_once,"max_repair_requests":max_repairs,
-            "max_requests_first_pass":max_calls,"blocked":blocked,"tasks":rows,"pool":plan.pool,"checks":checks})
-        );
+            "max_requests_first_pass":max_calls,"blocked":blocked,"tasks":rows,"pool":plan.pool,"checks":checks});
+        Ok((code, Some(report)))
     } else {
         println!(
             "{blocked} blocked. First pass request limit {max_calls}. Readiness is checked again at dispatch."
@@ -454,8 +462,8 @@ async fn preview(
                 "Shareable tasks may send the system prompt, task text and eligible dependency evidence. The gateway must enforce zero spend."
             );
         }
+        Ok((code, None))
     }
-    Ok(if blocked == 0 { 0 } else { 2 })
 }
 
 async fn run(

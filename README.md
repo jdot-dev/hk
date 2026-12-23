@@ -48,6 +48,7 @@ For a real review, give HK **one decision and the files needed to make it**. The
 | Run a dependency graph with native workers | `hk run --help`, then `hk status RUN` |
 | Schedule a pool, resume work, or review receipts | [Swarm guide](docs/swarm.md) |
 | Send approved tasks through a local RattleRoute listener | [Gateway setup](docs/swarm.md#use-rattleroute) |
+| Let another agent or script inspect or run a plan | [MCP and local HTTP](docs/clients.md) |
 | Use an existing Hermes profile or OpenCode installation | `hk hermes --help` or `hk opencode --help` |
 
 `hk` with no arguments opens the live interface in a terminal. It reads configured local sources, which can include agent session metadata, and can contact local services. See [the terminal guide](docs/terminal.md) before using it on a shared screen.

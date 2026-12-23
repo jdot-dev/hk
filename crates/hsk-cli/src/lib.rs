@@ -103,7 +103,17 @@ enum Command {
     },
     /// Discover local Basalt models, inspect usage or run a slot-limited swarm.
     Basalt(basalt::Basalt),
-    /// Run a private-by-default, quota-aware Free Swarm and collect it for Hermes.
+    /// Offer one swarm plan or run to a trusted MCP client over stdio.
+    Mcp(swarm::Access),
+    /// Serve one swarm plan or run as authenticated loopback HTTP using HK_CLIENT_KEY.
+    Serve {
+        #[command(flatten)]
+        access: swarm::Access,
+        /// Bind 127.0.0.1 on this port. Use zero for an OS-assigned port.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
+    /// Schedule a private-by-default, quota-aware Free Swarm and collect its results.
     #[command(visible_alias = "free-swarm")]
     Swarm {
         #[command(subcommand)]
@@ -465,6 +475,10 @@ async fn execute(cli: Cli) -> Result<u8> {
     });
     let result = async {
         let summary = match cli.command {
+            Command::Mcp(access) => return access.serve(None, environment, cancel.clone()).await,
+            Command::Serve { access, port } => {
+                return access.serve(Some(port), environment, cancel.clone()).await;
+            }
             Command::Swarm { action } => return action.execute(&environment, cancel.clone()).await,
             Command::Run {
                 run,

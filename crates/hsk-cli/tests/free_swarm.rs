@@ -19,6 +19,9 @@ use std::{
 };
 use tempfile::tempdir;
 
+#[path = "free_swarm/clients.rs"]
+mod clients;
+
 const LOCAL: &str = "test-basalt";
 const CLOUD: &str = "openrouter/studio/model:free";
 const SECOND: &str = "opencode-zen/worker-free";

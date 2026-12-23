@@ -426,13 +426,12 @@ fn fingerprint(p: &Project) -> String {
 }
 
 pub(super) fn collect(
-    dir: &Path,
+    project: &Project,
     task: Option<&str>,
     with_brief: bool,
     offset: usize,
     limit: usize,
-) -> Result<()> {
-    let project = Project::open(dir, false)?;
+) -> Result<Value> {
     if let Some(id) = task {
         let i = project
             .plan
@@ -457,13 +456,12 @@ pub(super) fn collect(
                 .map_err(|_| anyhow::anyhow!("this task has no structured review brief"))?;
             answer["untrusted_brief"] = serde_json::to_value(brief)?;
         }
-        println!("{answer}");
-        return Ok(());
+        return Ok(answer);
     }
     project.verify()?;
     let view = project.snapshot();
     let complete = project.jobs.iter().all(|j| j.phase == Phase::Done);
-    let digest = complete.then(|| fingerprint(&project));
+    let digest = complete.then(|| fingerprint(project));
     if let Some(decision) = &project.decision {
         ensure!(
             digest.as_ref() == Some(&decision.digest),
@@ -485,14 +483,12 @@ pub(super) fn collect(
                 .push(row["id"].as_str().unwrap_or_default().into());
         }
     }
-    println!(
-        "{}",
+    Ok(
         json!({"schema":"hk.swarm.review.v1","run_id":project.plan.run_id,
         "phase":view.json["phase"],"counts":view.json["counts"],"digest":digest,"exceptions":page,
         "offset":offset,"next_offset":(next<total).then_some(next),"exception_count":total,
-        "disagreements":disputes,"decision":project.decision,"spend_limit_usd":0,"reported_cloud_cost_usd":view.json["reported_cloud_cost_usd"]})
-    );
-    Ok(())
+        "disagreements":disputes,"decision":project.decision,"spend_limit_usd":0,"reported_cloud_cost_usd":view.json["reported_cloud_cost_usd"]}),
+    )
 }
 
 pub(super) fn approve(
