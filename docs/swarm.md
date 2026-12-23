@@ -21,7 +21,8 @@ printf '%s\n' 'def may_dispatch(used, limit):' '    return used <= limit' > "$wo
 The preview should show one local task, `review-001`, with an evidence check. Open `tasks.jsonl` to see the question and both snapshots. A fourth attempt is possible because the function accepts equality. A useful review should catch the mismatch and propose `assert not may_dispatch(3, 3)`.
 
 - Repeat `--file` for related inputs. Editing a source after initialization leaves its snapshot unchanged. Use `--separate` for unrelated reviews, one task per file with the same goal.
-- Each file must be nonblank UTF-8 under the project directory, up to 64 KiB. Each brief allows up to 16 sources and 120 KiB after JSON encoding. Use a short excerpt when the whole file would exceed those limits.
+- Each file must be nonblank UTF-8 under the project directory, up to 64 KiB. Each brief allows up to 16 sources and 120 KiB after line labels and JSON encoding. Use a short excerpt when the whole file would exceed those limits.
+- New review plans label each file line in the worker prompt. For `12|return value` the worker cites line `12` and quotes `return value`. HK checks the quote against the original line and shows the original text with `--with-brief`. Exact-answer tasks keep the raw text. Existing plans still work. Run `swarm init` in a new directory to add labels.
 - With a goal alone, put the facts in the goal. A worker can cite a line of that text using the path `goal`. With no goal or files, HK creates a synthetic retry example.
 
 `pool.json` selects one Basalt slot at `http://127.0.0.1:9292/v1`. The default `auto` needs a suitable loaded model. Set the exact ID if selection is ambiguous. Each task needs a capability the model advertises in the plan, in this case `review`.

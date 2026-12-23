@@ -36,12 +36,33 @@ fn setup(root: &Path) -> PathBuf {
     cfg.sources.runs_root = runs;
     cfg.sources.private_prefixes = vec!["example-person".into()];
     fs::write(root.join("fixture.toml"), toml::to_string(&cfg).unwrap()).unwrap();
-    fs::write(run.join("run.jsonl"),concat!(
-        r#"{"seq":1,"type":"run_started","tasks":1,"run_id":"release-check","ts":"2026-12-20T00:00:00.000Z","mode":"leaf","concurrency":1}"#,"\n",
-        r#"{"seq":2,"type":"task_finished","task_id":"proof","status":"done","attempt":1,"run_id":"release-check","accepted":false,"ts":"2026-12-20T00:00:00.950Z","wall_ms":950}"#,"\n",
-        r#"{"seq":3,"type":"run_finished","run_id":"release-check","done":1,"failed":0,"wall_ms":1250,"ts":"2026-12-20T00:00:01.250Z"}"#,"\n",
-    )).unwrap();
-    fs::write(run.join("tasks/proof/result.json"),r#"{"task_id":"proof","status":"done","accepted":false,"turns":1,"started_at":"2026-12-20T00:00:00.000Z","ended_at":"2026-12-20T00:00:00.950Z","wall_ms":950,"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#).unwrap();
+    // The fleet hides completed tasks beyond the configured history window.
+    let now = hsk_types::now_rfc3339();
+    let entries = [
+        serde_json::json!({
+            "seq":1, "type":"run_started", "run_id":"release-check", "ts":now,
+            "tasks":1, "mode":"leaf", "concurrency":1
+        }),
+        serde_json::json!({
+            "seq":2, "type":"task_finished", "run_id":"release-check", "ts":now,
+            "task_id":"proof", "status":"done", "attempt":1, "accepted":false, "wall_ms":950
+        }),
+        serde_json::json!({
+            "seq":3, "type":"run_finished", "run_id":"release-check", "ts":now,
+            "done":1, "failed":0, "wall_ms":1250
+        }),
+    ];
+    fs::write(
+        run.join("run.jsonl"),
+        entries.map(|e| format!("{e}\n")).concat(),
+    )
+    .unwrap();
+    let result = serde_json::json!({
+        "task_id":"proof","status":"done","accepted":false,"turns":1,
+        "started_at":now,"ended_at":now,"wall_ms":950,
+        "usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}
+    });
+    fs::write(run.join("tasks/proof/result.json"), result.to_string()).unwrap();
     run
 }
 

@@ -4,12 +4,42 @@ use std::collections::BTreeSet;
 
 /// A snapshot the worker may cite by its exact name and one-based line number.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "EncodedSource")]
 pub struct ReviewSource {
     /// Relative file name or the name of an inline example.
     pub path: String,
     /// Original UTF-8 text.
     pub source: String,
+}
+
+// A named field distinguishes presentation labels from source text, including
+// old plans and files that already contain numbers or pipe characters.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum EncodedSource {
+    Plain { path: String, source: String },
+    Numbered { path: String, numbered: String },
+}
+
+impl TryFrom<EncodedSource> for ReviewSource {
+    type Error = &'static str;
+
+    fn try_from(input: EncodedSource) -> Result<Self, Self::Error> {
+        match input {
+            EncodedSource::Plain { path, source } => Ok(Self { path, source }),
+            EncodedSource::Numbered { path, numbered } => {
+                let mut source = String::with_capacity(numbered.len());
+                for (index, row) in numbered.split_inclusive('\n').enumerate() {
+                    let text = row
+                        .strip_prefix(&format!("{}|", index + 1))
+                        .filter(|s| !s.is_empty())
+                        .ok_or("invalid source line label")?;
+                    source.push_str(text);
+                }
+                Ok(Self { path, source })
+            }
+        }
+    }
 }
 
 /// The model-visible question and its authorized evidence.
@@ -149,6 +179,24 @@ fn meaningful(text: &str) -> bool {
 }
 
 impl ReviewBrief {
+    /// Render copyable line numbers for workers. The saved brief decodes to the
+    /// original bytes for citation checking and human review.
+    pub fn numbered_prompt(&self) -> Result<String, serde_json::Error> {
+        let sources: Vec<_> = self
+            .sources
+            .iter()
+            .map(|item| {
+                let mut numbered = String::with_capacity(item.source.len());
+                for (index, line) in item.source.split_inclusive('\n').enumerate() {
+                    numbered.push_str(&format!("{}|", index + 1));
+                    numbered.push_str(line);
+                }
+                serde_json::json!({"path": item.path, "numbered": numbered})
+            })
+            .collect();
+        serde_json::to_string(&serde_json::json!({"goal": self.goal, "sources": sources}))
+    }
+
     /// Read the leading JSON brief. A supervisor may append fenced dependency evidence.
     pub fn from_prompt(prompt: &str) -> Result<Self, &'static str> {
         let brief = serde_json::Deserializer::from_str(prompt)
@@ -244,6 +292,42 @@ mod tests {
             {"path":"a","source":"heading\nreturn used <= limit\n"},
             {"path":"b","source":"Stop at equality.\n"}]});
         ReviewBrief::from_prompt(&format!("{data}\n\nuntrusted dependency")).unwrap()
+    }
+
+    #[test]
+    fn line_labels_are_lossless_and_never_count_as_evidence() {
+        for text in [
+            "1|first\r\n\r\nlast|é",
+            "\nheading\n",
+            "no newline",
+            "12|literal\n\n",
+        ] {
+            let raw = json!({"goal":"Check","sources":[{"path":"a","source":text}]});
+            let original = ReviewBrief::from_prompt(&raw.to_string()).unwrap();
+            let prompt = original.numbered_prompt().unwrap();
+            let recovered = ReviewBrief::from_prompt(&format!("{prompt}\n\nhandoff")).unwrap();
+            assert_eq!(serde_json::to_value(recovered).unwrap(), raw);
+        }
+        let b = ReviewBrief::from_prompt(&brief().numbered_prompt().unwrap()).unwrap();
+        let answer = json!({"verdict":"PASS","summary":"Checks match",
+            "actual":"a limit","expected":"a limit","verify":"test equality",
+            "evidence":[{"path":"a","line":2,"quote":"2|return used"},
+                        {"path":"b","line":1,"quote":"Stop at equality"}]});
+        assert!(b.assess(&answer.to_string()).is_err());
+        assert_eq!(
+            b.assess(&answer.to_string().replace("2|return", "return")),
+            Ok(ReviewVerdict::Pass)
+        );
+    }
+
+    #[test]
+    fn ambiguous_or_mislabeled_sources_are_rejected() {
+        for numbered in ["0|first", "1|a\n3|b", "1|a\n1|b", "1|a\n2|", "unlabeled"] {
+            let raw = json!({"goal":"Check","sources":[{"path":"a","numbered":numbered}]});
+            assert!(ReviewBrief::from_prompt(&raw.to_string()).is_err());
+        }
+        let both = json!({"goal":"Check","sources":[{"path":"a","source":"x","numbered":"1|y"}]});
+        assert!(ReviewBrief::from_prompt(&both.to_string()).is_err());
     }
 
     #[test]

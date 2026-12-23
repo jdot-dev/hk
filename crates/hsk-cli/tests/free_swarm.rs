@@ -1750,6 +1750,17 @@ async fn findings_and_gaps_require_attention_and_never_trigger_rewrites() {
         let root = temp.path();
         review_plan(root, &ep);
         let status = run(root, &[RUN, &["--repair-once"]].concat(), 0);
+        let sent = ep.calls();
+        let instructions = sent[0]["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(instructions.matches(r#""path":"path of source"#).count(), 2);
+        assert!(!instructions.contains("retry.py"));
+        let user = &sent[0]["messages"][1];
+        assert_eq!(user["role"], "user");
+        let wire: Value = serde_json::from_str(user["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            wire["sources"][0]["numbered"],
+            "1|def may_dispatch(used, limit):\n2|    return used <= limit"
+        );
         assert_eq!(status["counts"][count], 1);
         assert_eq!(status["counts"]["review"], 1);
         assert_eq!(
@@ -1778,6 +1789,10 @@ async fn findings_and_gaps_require_attention_and_never_trigger_rewrites() {
         );
         let brief = &full["untrusted_brief"];
         assert_eq!(brief["goal"], "Does may_dispatch enforce the limit?");
+        assert_eq!(
+            brief["sources"][0],
+            json!({"path":"retry.py","source":"def may_dispatch(used, limit):\n    return used <= limit"})
+        );
         assert_eq!(brief["sources"][1]["source"], "At most three attempts.");
         let digest = review["digest"].as_str().unwrap();
         run(
@@ -1827,6 +1842,37 @@ async fn correction_is_bounded_and_does_not_replay_the_rejected_text() {
         assert_eq!(run(root, RESUME, exit)["tasks"][0]["attempt"], 2);
         assert_eq!(ep.count(), 2);
     }
+}
+
+#[test]
+fn line_labels_count_toward_the_wire_limit_and_skip_exact_tasks() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    // This would fit as raw text, including JSON escaping, but not with labels.
+    let text = "x\n".repeat(15_000);
+    fs::write(root.join("lines"), &text).unwrap();
+    fs::write(root.join("reference"), "15000").unwrap();
+    let args = [
+        "swarm",
+        "init",
+        "plan",
+        "--goal",
+        "Count rows",
+        "--file",
+        "lines",
+    ];
+    let out = cmd(root, &args).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exceeds 120 KiB"));
+    output(out, 1);
+    assert!(!root.join("plan").exists());
+    call(
+        root,
+        &[&args[..], &["--expect-file", "reference"]].concat(),
+        0,
+    );
+    let task = load(&root.join("plan/tasks.jsonl"));
+    let brief: Value = serde_json::from_str(task["prompt"].as_str().unwrap()).unwrap();
+    assert_eq!(brief["sources"][0], json!({"path":"lines","source":text}));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
